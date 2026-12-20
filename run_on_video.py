@@ -19,6 +19,13 @@ Timestamps are VIDEO time (frame_index / fps), not wall-clock processing
 time -- ground truth labels refer to where you are in the recording, not
 how long your laptop took to process it.
 
+Each row also logs track_id (the tracker's own physical-track number, not
+the recognized identity) -- this is what make_identity_gt_template.py groups
+by to measure recognition accuracy separately from engagement-level
+accuracy: "did it correctly tell people apart" is a different question from
+"was the engagement score right," and conflating them hides which one
+actually needs fixing.
+
 Usage:
     python run_on_video.py path/to/recording.mp4 --classgroup "2 Gigih" --out predictions.csv
 """
@@ -218,6 +225,7 @@ def main():
 
                 rows.append({
                     "elapsed_seconds": round(elapsed, 2),
+                    "track_id": track.id,
                     "student_id": track.student_id,
                     "student_name": track.student_name,
                     "pose": pose,
@@ -235,7 +243,7 @@ def main():
 
     with open(args.out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=[
-            "elapsed_seconds", "student_id", "student_name",
+            "elapsed_seconds", "track_id", "student_id", "student_name",
             "pose", "expr", "posture", "score", "level",
         ])
         writer.writeheader()

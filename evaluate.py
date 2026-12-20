@@ -15,6 +15,11 @@ No external ML library required (no scikit-learn dependency) -- precision/
 recall/F1 for 3 classes is simple enough to compute directly and keeps this
 script runnable with nothing beyond the stdlib.
 
+The core scoring function (score_classification) is reused by
+generate_accuracy_report.py for the whole-class aggregate accuracy section
+too -- "compare predicted vs true category, report a confusion matrix" is
+the same computation in both places, just fed different pairs.
+
 Usage:
     python evaluate.py predictions.csv ground_truth.csv --tolerance 5
 """
@@ -47,6 +52,66 @@ def nearest_prediction(preds_for_student, t, tolerance):
     return best
 
 
+def score_classification(pairs, labels=LEVELS):
+    """Shared scoring core: `pairs` is a list of (true_label, pred_label).
+    Returns a dict with the confusion matrix, per-class precision/recall/F1,
+    macro F1, and overall accuracy -- used for engagement-level accuracy
+    here, and for whole-class aggregate accuracy in
+    generate_accuracy_report.py. Returns None if `pairs` is empty."""
+    if not pairs:
+        return None
+
+    confusion = {t: {p: 0 for p in labels} for t in labels}
+    for true_label, pred_label in pairs:
+        confusion[true_label][pred_label] += 1
+
+    total = len(pairs)
+    correct = sum(confusion[l][l] for l in labels)
+    accuracy = correct / total
+
+    per_class = {}
+    f1s = []
+    for label in labels:
+        tp = confusion[label][label]
+        fp = sum(confusion[t][label] for t in labels if t != label)
+        fn = sum(confusion[label][p] for p in labels if p != label)
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+        per_class[label] = {"precision": precision, "recall": recall, "f1": f1}
+        f1s.append(f1)
+
+    return {
+        "labels": labels,
+        "confusion": confusion,
+        "total": total,
+        "accuracy": accuracy,
+        "per_class": per_class,
+        "macro_f1": sum(f1s) / len(f1s),
+    }
+
+
+def format_report(result, title="Classification accuracy"):
+    """Renders a score_classification() result as the same text report
+    evaluate.py has always printed -- factored out so
+    generate_accuracy_report.py can reuse the exact same formatting."""
+    labels = result["labels"]
+    lines = [f"\n{title}", f"Overall accuracy: {result['accuracy']:.1%}  (n={result['total']})\n"]
+
+    lines.append("Confusion matrix (rows=true, cols=predicted):")
+    lines.append("            " + "".join(f"{p:>10}" for p in labels))
+    for t in labels:
+        lines.append(f"{t:>10}  " + "".join(f"{result['confusion'][t][p]:>10}" for p in labels))
+
+    lines.append("\nPer-class precision / recall / F1:")
+    for label in labels:
+        m = result["per_class"][label]
+        lines.append(f"  {label:>8}:  precision={m['precision']:.2f}  recall={m['recall']:.2f}  f1={m['f1']:.2f}")
+
+    lines.append(f"\nMacro-averaged F1: {result['macro_f1']:.2f}")
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("predictions_csv")
@@ -76,42 +141,13 @@ def main():
             else:
                 pairs.append((true_level, pred))
 
-    if not pairs:
+    result = score_classification(pairs)
+    if result is None:
         print("No matched ground-truth rows -- nothing to evaluate. Check student names match exactly between the two CSVs.")
         return
 
-    # Confusion matrix: confusion[true][pred] = count
-    confusion = {t: {p: 0 for p in LEVELS} for t in LEVELS}
-    for true_level, pred_level in pairs:
-        confusion[true_level][pred_level] += 1
-
-    total = len(pairs)
-    correct = sum(confusion[l][l] for l in LEVELS)
-    accuracy = correct / total
-
-    print(f"\nMatched {total} ground-truth points ({len(unmatched)} unmatched, tolerance={args.tolerance}s)")
-    print(f"Overall accuracy: {accuracy:.1%}\n")
-
-    print("Confusion matrix (rows=true, cols=predicted):")
-    header = "            " + "".join(f"{p:>10}" for p in LEVELS)
-    print(header)
-    for t in LEVELS:
-        print(f"{t:>10}  " + "".join(f"{confusion[t][p]:>10}" for p in LEVELS))
-
-    print("\nPer-class precision / recall / F1:")
-    f1s = []
-    for level in LEVELS:
-        tp = confusion[level][level]
-        fp = sum(confusion[t][level] for t in LEVELS if t != level)
-        fn = sum(confusion[level][p] for p in LEVELS if p != level)
-        precision = tp / (tp + fp) if (tp + fp) else 0.0
-        recall = tp / (tp + fn) if (tp + fn) else 0.0
-        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
-        f1s.append(f1)
-        print(f"  {level:>8}:  precision={precision:.2f}  recall={recall:.2f}  f1={f1:.2f}")
-
-    macro_f1 = sum(f1s) / len(f1s)
-    print(f"\nMacro-averaged F1: {macro_f1:.2f}")
+    print(f"\nMatched {result['total']} ground-truth points ({len(unmatched)} unmatched, tolerance={args.tolerance}s)")
+    print(format_report(result, title="Per-student engagement-level accuracy"))
 
     if unmatched:
         print(f"\n{len(unmatched)} ground-truth point(s) had no prediction within {args.tolerance}s -- "
