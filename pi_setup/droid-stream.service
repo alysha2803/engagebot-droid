@@ -15,9 +15,9 @@ After=network.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/engagebot-droid
-ExecStart=/usr/bin/python3 /home/pi/engagebot-droid/pi_stream_server.py
+User=droid
+WorkingDirectory=/home/droid/engagebot-droid
+ExecStart=/usr/bin/python3 /home/droid/engagebot-droid/pi_stream_server.py
 Restart=on-failure
 RestartSec=3
 

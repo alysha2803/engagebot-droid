@@ -114,6 +114,16 @@ GROWTH_MIN_SCORE        = float(os.getenv("GROWTH_MIN_SCORE", "0.75"))
 GROWTH_COOLDOWN_SECONDS = float(os.getenv("GROWTH_COOLDOWN_SECONDS", "60"))
 MIN_FACE_CONTAINMENT    = 0.5    # fraction of the face bbox that must sit inside a YOLO person box to count as a match
 
+# Audio source override. Normally follows the camera (Pi camera -> Pi mic,
+# laptop webcam -> laptop mic), but video and audio don't always come from
+# the same place in practice -- e.g. a USB "mic+speaker" that turns out to
+# only expose a speaker to Linux (no capture PCM at all), so the Pi has a
+# working camera but no usable mic. "auto" (default) keeps the old
+# camera-follows-audio behaviour; "laptop" forces the laptop's own mic
+# regardless of CAMERA_SOURCE; "pi" forces the Pi stream (useful once a
+# working Pi mic exists again, to avoid silently falling back to "auto").
+AUDIO_SOURCE = os.getenv("AUDIO_SOURCE", "auto").lower()
+
 _COL_GREEN = (50, 205, 120)
 _COL_ORANGE = (0, 165, 255)
 _COL_RED = (60, 80, 220)
@@ -361,7 +371,18 @@ def main():
     embedder = FaceEmbedder()
     tracker = IoUTracker()
     pose_model = YOLO("yolov8n-pose.pt")
-    noise_monitor = NoiseMonitor(f"{pi_base}/audio.pcm" if pi_base else None)
+
+    if AUDIO_SOURCE == "laptop":
+        audio_url = None
+        print("  [INFO] AUDIO_SOURCE=laptop -- using the laptop's own mic regardless of camera source.")
+    elif AUDIO_SOURCE == "pi":
+        if pi_base is None:
+            print("  [WARN] AUDIO_SOURCE=pi but CAMERA_SOURCE isn't a Pi stream URL -- no Pi to get audio from. Noise monitoring disabled.")
+        audio_url = f"{pi_base}/audio.pcm" if pi_base else None
+    else:
+        audio_url = f"{pi_base}/audio.pcm" if pi_base else None
+
+    noise_monitor = NoiseMonitor(audio_url)
     noise_monitor.start()
     led_client = LEDClient(pi_base)   # None when no Pi -- LEDClient handles that itself
     aggregators = {}   # student_id -> StudentAggregator

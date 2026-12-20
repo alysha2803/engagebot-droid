@@ -19,7 +19,9 @@ everywhere `pi` appears below):
 - `pi_stream_server.py`
 - `kiosk.html`
 - `pi_setup/droid-stream.service`
-- `pi_setup/droid-kiosk.desktop`
+- `pi_setup/labwc-autostart` (on the current image, which uses labwc — see
+  step 4c; `pi_setup/droid-kiosk.desktop` is kept only for an older image
+  still using the LXDE-pi desktop instead)
 
 Nothing else from the laptop's `engagebot-droid` folder needs to go on the
 Pi — everything else (`classroom_session.py`, `enroll_student.py`, the
@@ -37,7 +39,7 @@ From a PowerShell window **on your laptop** (not the Pi), replace
 ```powershell
 cd C:\Users\Alysha\Downloads\engagebot-droid
 scp pi_stream_server.py kiosk.html pi@192.168.100.41:/home/pi/engagebot-droid/
-scp pi_setup/droid-stream.service pi_setup/droid-kiosk.desktop pi@192.168.100.41:/home/pi/engagebot-droid/
+scp pi_setup/droid-stream.service pi_setup/labwc-autostart pi@192.168.100.41:/home/pi/engagebot-droid/pi_setup/
 ```
 
 It'll ask for your Pi's password each time. If `scp` isn't recognized,
@@ -55,26 +57,37 @@ SSH into the Pi, then:
 
 ```bash
 sudo apt update
-sudo apt install -y python3-picamera2 python3-flask portaudio19-dev
+sudo apt install -y python3-opencv python3-flask portaudio19-dev v4l-utils
 /usr/bin/python3 -m pip install sounddevice numpy --break-system-packages
 ```
 
 Notes:
 - Use `/usr/bin/python3` specifically, not plain `python3` — same reason as
-  before in this project: `python3` may resolve to a pyenv shim, and
-  `picamera2` only works with the system Python apt installs into.
-- `python3-picamera2` and `python3-flask` come via `apt`, not `pip` —
-  `picamera2` specifically needs the system libcamera bindings that only
-  the apt package provides; a pip-installed copy generally won't work.
+  before in this project: `python3` may resolve to a pyenv shim.
+- `python3-opencv` and `python3-flask` come via `apt`, not `pip` — the apt
+  build is prebuilt for the Pi's ARM CPU; a pip-installed `opencv-python`
+  can take a very long time to build from source or fail outright.
 - `--break-system-packages` is needed on Raspberry Pi OS Bookworm because
   it blocks plain `pip install` outside a virtual environment by default.
   This is a deliberate, safe override here, not a workaround for an error.
+- Video and audio both come from the Logitech C920 webcam (USB) now, not
+  the CSI camera module or a separate mic+speaker unit — an earlier USB
+  mic+speaker turned out to be playback-only with no capture PCM at all
+  (confirmed via `arecord -l`), while the C920 has a real working mic and
+  does its own hardware MJPEG encoding. Plug the C920 into any USB port
+  on the Pi before starting `pi_stream_server.py`.
 
 **Check it worked:**
 ```bash
-/usr/bin/python3 -c "import flask, picamera2, sounddevice, numpy; print('all imports OK')"
+/usr/bin/python3 -c "import cv2, flask, sounddevice, numpy; print('all imports OK')"
 ```
 If that prints `all imports OK` with no errors, you're good.
+
+**Check the C920 is recognized** (plug it in first):
+```bash
+v4l2-ctl --list-devices   # should list "HD Pro Webcam C920" with a /dev/videoN
+arecord -l                # should list a capture device for "C920"
+```
 
 ---
 
@@ -172,10 +185,41 @@ or you put the folder somewhere else, edit
 
 ### 4c. Install the kiosk autostart entry
 
+First check which desktop compositor you're on — the current Raspberry Pi
+OS default (labwc) doesn't honor the older `~/.config/autostart/*.desktop`
+mechanism:
+
+```bash
+ps aux | grep -E 'wayfire|labwc' | grep -v grep
+```
+
+**If that printed something (labwc or wayfire)** — use the labwc autostart
+script:
+```bash
+sudo apt install -y swaybg
+mkdir -p ~/.config/labwc
+cp /home/pi/engagebot-droid/pi_setup/labwc-autostart ~/.config/labwc/autostart
+chmod +x ~/.config/labwc/autostart
+```
+(`swaybg` paints the kiosk's own brand color over the screen immediately
+on login, so you see that instead of the plain default desktop during the
+gap before Chromium is ready.)
+
+**If that printed nothing** (older LXDE-pi desktop) — use the XDG
+autostart entry instead:
 ```bash
 mkdir -p ~/.config/autostart
 cp /home/pi/engagebot-droid/pi_setup/droid-kiosk.desktop ~/.config/autostart/
 ```
+
+Also confirm the Chromium binary name matches what's in whichever file you
+just installed — it's `chromium` on newer images, `chromium-browser` on
+older ones:
+```bash
+which chromium chromium-browser
+```
+If it printed only one of the two, and that's not what the autostart
+file/script uses, edit it to match before moving on.
 
 No "check it worked" step here on its own — you'll confirm it in step 5
 below, since it only does anything on a fresh boot into the desktop.
@@ -272,9 +316,11 @@ a slower path by nature. Two things narrow the gap:
    setup, disable background network/update checks, RAM-backed cache) —
    Chromium's own startup overhead was likely the bigger part of the delay,
    not the wait itself.
-2. Re-install the autostart entry and re-test:
+2. Re-install the autostart entry and re-test (labwc — see step 4c for the
+   older-desktop equivalent):
    ```bash
-   cp /home/pi/engagebot-droid/pi_setup/droid-kiosk.desktop ~/.config/autostart/
+   cp /home/pi/engagebot-droid/pi_setup/labwc-autostart ~/.config/labwc/autostart
+   chmod +x ~/.config/labwc/autostart
    ```
    Then power-cycle again (not `sudo reboot` — see step 5 above for why).
 

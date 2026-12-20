@@ -1,0 +1,41 @@
+#!/bin/sh
+# Copy this file to ~/.config/labwc/autostart on the Pi (create the
+# ~/.config/labwc folder first if it doesn't exist), then chmod +x it.
+#
+# Raspberry Pi OS's current default desktop (labwc, a Wayland compositor)
+# does NOT run ~/.config/autostart/*.desktop files the way the older X11
+# desktop (LXDE-pi) did -- it has its own autostart mechanism instead: a
+# plain shell script at ~/.config/labwc/autostart, run once per session on
+# login. If you're on an older image still using LXDE-pi, use
+# droid-kiosk.desktop instead; check with `ps aux | grep -E 'wayfire|labwc'`.
+#
+# Requires Desktop Autologin to be enabled via `sudo raspi-config` ->
+# System Options -> Boot / Auto Login -> Desktop Autologin, so no one has
+# to log in by hand.
+#
+# Instead of a blind fixed sleep, this actively polls the droid server
+# every 0.5s (up to 15s) and launches Chromium the moment it responds --
+# faster on a quick boot, still robust on a slow one. The extra Chromium
+# flags below (no-first-run, disabled background networking/component
+# updates/translate, RAM-backed disk cache) cut Chromium's own startup
+# overhead, which is the bigger part of the delay, not the wait itself.
+# The trailing `&` is required -- without it, this script (and the rest of
+# the labwc session startup) would block forever waiting for Chromium to
+# exit.
+#
+# swaybg paints the kiosk's own dark-green brand color (matching
+# kiosk.html's idle-screen background) over the whole screen the instant
+# the session starts, before Chromium is ready -- so instead of briefly
+# seeing the plain default desktop, you see the right color immediately
+# and the kiosk content just fades in on top of it a moment later.
+# Requires `sudo apt install -y swaybg` once. (A taskbar/panel, if one is
+# configured, is a separate layer swaybg doesn't cover, so it may still
+# flash briefly -- not fixable from here.)
+
+swaybg -c '#1E2B1A' &
+
+for i in $(seq 1 30); do
+    curl -s http://localhost:5001/kiosk/state > /dev/null && break
+    sleep 0.5
+done
+chromium --kiosk --noerrdialogs --disable-infobars --disable-session-crashed-bubble --incognito --no-first-run --disable-translate --disable-background-networking --disable-component-update --check-for-update-interval=31536000 --disk-cache-dir=/dev/null http://localhost:5001/ &
