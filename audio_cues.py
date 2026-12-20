@@ -18,17 +18,21 @@ loudness, not whether it's specifically speech. Thresholds are rough
 starting points, same situation as every other cue in this project until
 tuned against real classroom recordings.
 
-NoiseMonitor pulls audio from the PI's mic over the network
+NoiseMonitor normally pulls audio from the PI's mic over the network
 (pi_stream_server.py's /audio.pcm route), not the laptop's own mic -- same
-"Pi captures, laptop computes" split as video. noise_test.py still uses
-the laptop's local mic directly for quick standalone sanity checks; this
-class is what the real classroom_session.py uses.
+"Pi captures, laptop computes" split as video. When there's no Pi stream
+configured (CAMERA_SOURCE is a plain laptop-webcam index, e.g. for quick
+dev/testing), it automatically falls back to the laptop's own mic instead
+-- same symmetry as the video side already falling back to the laptop
+webcam in that situation. noise_test.py still uses the laptop mic directly
+too, for standalone sanity checks outside a full classroom_session.py run.
 """
 import threading
 import time
 
 import httpx
 import numpy as np
+import sounddevice as sd
 
 QUIET_DBFS    = -40.0   # below this: near-silence
 LOUD_DBFS     = -20.0   # above this: loud / likely disruptive
@@ -68,14 +72,13 @@ class NoiseMonitor:
     quiet/moderate/loud distribution, same shape as the per-student
     pose/expression/posture distributions.
 
-    `stream_url=None` disables audio monitoring entirely (e.g. when
-    CAMERA_SOURCE is a plain laptop-webcam index during dev/testing and
-    there's no Pi to stream from) rather than silently falling back to the
-    laptop's own mic, which would defeat the point of this being the Pi's mic."""
+    `stream_url=None` switches to the laptop's own local mic instead of a
+    Pi stream -- a dev/testing fallback, not the real deployment path."""
 
     SAMPLE_RATE = 16000
     ANALYSIS_SECONDS = 0.5
     _ANALYSIS_BYTES = int(SAMPLE_RATE * ANALYSIS_SECONDS * 2)   # int16 = 2 bytes/sample
+    _ANALYSIS_FRAMES = int(SAMPLE_RATE * ANALYSIS_SECONDS)
 
     def __init__(self, stream_url=None):
         self._stream_url = stream_url
@@ -84,14 +87,26 @@ class NoiseMonitor:
         self._lock = threading.Lock()
         self._running = False
         self._thread = None
+        self._local_stream = None   # only set when using the laptop mic fallback
 
     def start(self):
-        if self._stream_url is None:
-            print("  [INFO] No Pi audio stream configured -- noise monitoring disabled for this session.")
-            return
         self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        if self._stream_url is None:
+            print("  [INFO] No Pi audio stream configured -- using the laptop's own mic instead (dev/testing fallback).")
+            self._local_stream = sd.InputStream(
+                samplerate=self.SAMPLE_RATE, channels=1, dtype="int16",
+                blocksize=self._ANALYSIS_FRAMES, callback=self._local_callback,
+            )
+            self._local_stream.start()
+        else:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def _local_callback(self, indata, frames, time_info, status):
+        level, _ = classify_noise(rms_dbfs(indata[:, 0]))
+        with self._lock:
+            self._counts[level] += 1
+            self._last_level = level
 
     def _run(self):
         while self._running:
@@ -116,6 +131,10 @@ class NoiseMonitor:
 
     def stop(self):
         self._running = False
+        if self._local_stream is not None:
+            self._local_stream.stop()
+            self._local_stream.close()
+            self._local_stream = None
 
     def current_level(self):
         with self._lock:
