@@ -192,9 +192,14 @@ def classify(pitch, yaw, ear_avg, mar_val):
 
 
 def score_to_level(score):
+    # Low/medium boundary raised from 0.35 to 0.45 after a real accuracy test
+    # showed "down" pose + "neutral"/"drowsy" expression consistently fusing
+    # to 0.37-0.46 -- comfortably "medium" under the old cutoff, but a human
+    # reviewer consistently judged that exact behaviour (looking down,
+    # drowsy) as "low" engagement. See generate_accuracy_report.py.
     if score >= 0.65:
         return "high"
-    if score >= 0.35:
+    if score >= 0.45:
         return "medium"
     return "low"
 
