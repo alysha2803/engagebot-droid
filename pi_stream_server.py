@@ -10,6 +10,11 @@ auto-start on boot (see pi_setup/):
     GET  /kiosk/state     the kiosk page's own poll endpoint (JSON)
     POST /kiosk           the laptop pushes session state + color here
 
+It also sends a heartbeat to the EngageBot backend every minute (battery if
+readable, temperature, Wi-Fi, power, camera/mic, whether a lesson is running),
+so the admin web app can show the droid as online or offline. Configure it in
+pi.env (see pi.env.example); without it the heartbeat is simply skipped.
+
 All compute (MediaPipe, YOLO, ArcFace, scoring) stays on the laptop -- the
 Pi only captures/streams and displays. This is the same "Pi stays a thin
 sensor + actuator, laptop is the single source of truth" split as every
@@ -28,9 +33,17 @@ One-time setup on the Pi:
 Run (or let the systemd service run it):
     /usr/bin/python3 pi_stream_server.py
 """
+import glob
 import io
+import json
+import os
 import queue
+import socket
+import subprocess
 import threading
+import time
+import urllib.error
+import urllib.request
 
 import numpy as np
 import sounddevice as sd
@@ -55,11 +68,13 @@ app = Flask(__name__, static_folder=None)
 class _StreamingOutput(io.BufferedIOBase):
     def __init__(self):
         self.frame = None
+        self.last_frame_at = 0.0   # for the heartbeat's camera check
         self.condition = threading.Condition()
 
     def write(self, buf):
         with self.condition:
             self.frame = buf
+            self.last_frame_at = time.monotonic()
             self.condition.notify_all()
 
 
@@ -92,9 +107,12 @@ def stream_mjpg():
 # ─────────────────────────────────────────────────────────────────────────
 
 _audio_queue = queue.Queue(maxsize=50)
+_last_audio_at = 0.0   # for the heartbeat's mic check
 
 
 def _audio_callback(indata, frames, time_info, status):
+    global _last_audio_at
+    _last_audio_at = time.monotonic()
     try:
         _audio_queue.put_nowait(bytes(indata))
     except queue.Full:
@@ -154,5 +172,144 @@ def kiosk_update():
     return jsonify({"ok": True})
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Heartbeat -- tells the backend every minute that the droid is on and how
+# it is doing. The backend shows a droid as offline after 5 minutes without
+# one. Standard library only (urllib), so nothing extra to install on the Pi.
+# Every reading is best-effort: anything the Pi can't read is just left out.
+# ─────────────────────────────────────────────────────────────────────────
+
+API_BASE = os.getenv("API_BASE", "").rstrip("/")
+DROID_ID = os.getenv("DROID_ID", "")            # as shown in Droid Management, e.g. DRD-001
+DROID_API_KEY = os.getenv("DROID_API_KEY", "")  # same value as the backend's DROID_API_KEY
+DROID_FIRMWARE = os.getenv("DROID_FIRMWARE", "")
+HEARTBEAT_INTERVAL = int(os.getenv("HEARTBEAT_INTERVAL", "60"))
+FRESH_SECONDS = 10   # camera/mic count as working if they produced data this recently
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _battery_percent():
+    # Only UPS HATs / batteries that register with Linux show up here; a plain
+    # USB power bank does not report its charge, so this is usually None.
+    for path in sorted(glob.glob("/sys/class/power_supply/*/capacity")):
+        value = _read(path)
+        if value and value.isdigit():
+            return max(0, min(100, int(value)))
+    return None
+
+
+def _cpu_temp_c():
+    value = _read("/sys/class/thermal/thermal_zone0/temp")
+    return round(int(value) / 1000, 1) if value and value.lstrip("-").isdigit() else None
+
+
+def _wifi_signal_dbm():
+    text = _read("/proc/net/wireless")
+    for line in (text or "").splitlines()[2:]:
+        parts = line.split()
+        if len(parts) > 3:
+            try:
+                return int(float(parts[3]))
+            except ValueError:
+                pass
+    return None
+
+
+def _uptime_sec():
+    value = _read("/proc/uptime")
+    return int(float(value.split()[0])) if value else None
+
+
+def _under_voltage():
+    # Bit 0: under-voltage right now. Bit 16: it has happened since boot.
+    try:
+        out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=5).stdout
+        flags = int(out.strip().split("=")[1], 16)
+        return bool(flags & 0x1 or flags & 0x10000)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _ip_address():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))   # no packet is sent; this just picks the outgoing interface
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _heartbeat_body():
+    now = time.monotonic()
+    with _kiosk_lock:
+        in_lesson = _kiosk_state.get("state") not in ("idle", "", None)
+    health = {
+        "cpuTempC": _cpu_temp_c(),
+        "wifiSignalDbm": _wifi_signal_dbm(),
+        "uptimeSec": _uptime_sec(),
+        "underVoltage": _under_voltage(),
+        "cameraOk": now - _video_output.last_frame_at < FRESH_SECONDS,
+        "micOk": now - _last_audio_at < FRESH_SECONDS,
+        "inLesson": in_lesson,
+        "ipAddress": _ip_address(),
+    }
+    body = {"battery": _battery_percent(), "health": {k: v for k, v in health.items() if v is not None}}
+    if DROID_FIRMWARE:
+        body["firmware"] = DROID_FIRMWARE
+    return body
+
+
+def _send_heartbeat():
+    request_ = urllib.request.Request(
+        f"{API_BASE}/droids/{DROID_ID}/heartbeat",
+        data=json.dumps(_heartbeat_body()).encode(),
+        headers={"Content-Type": "application/json", "X-Droid-Key": DROID_API_KEY},
+        method="POST",
+    )
+    # 90 s: the free backend can take up to a minute to wake from sleep
+    with urllib.request.urlopen(request_, timeout=90) as response:
+        response.read()
+
+
+def _heartbeat_loop():
+    last_problem = None
+    while True:
+        try:
+            _send_heartbeat()
+            if last_problem:
+                print("Heartbeat: reaching the backend again")
+            last_problem = None
+        except urllib.error.HTTPError as exc:
+            problem = {401: "rejected: DROID_API_KEY does not match the backend",
+                       404: f"rejected: no droid {DROID_ID} in Droid Management"}.get(exc.code, f"HTTP {exc.code}")
+            if problem != last_problem:
+                print(f"Heartbeat {problem}")
+            last_problem = problem
+        except Exception as exc:  # no network, backend down, ...
+            problem = f"failed: {exc}"
+            if problem != last_problem:
+                print(f"Heartbeat {problem}")
+            last_problem = problem
+        time.sleep(HEARTBEAT_INTERVAL)
+
+
+def _start_heartbeat():
+    missing = [name for name, value in
+               (("API_BASE", API_BASE), ("DROID_ID", DROID_ID), ("DROID_API_KEY", DROID_API_KEY)) if not value]
+    if missing:
+        print(f"Heartbeat off: set {', '.join(missing)} in pi.env to show this droid as online")
+        return
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    print(f"Heartbeat on: {DROID_ID} -> {API_BASE} every {HEARTBEAT_INTERVAL}s")
+
+
 if __name__ == "__main__":
+    _start_heartbeat()
     app.run(host="0.0.0.0", port=PORT, threaded=True)

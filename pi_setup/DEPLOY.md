@@ -20,6 +20,7 @@ everywhere `pi` appears below):
 - `kiosk.html`
 - `pi_setup/droid-stream.service`
 - `pi_setup/droid-kiosk.desktop`
+- `pi.env.example` (becomes `pi.env` in step 4b, for the heartbeat)
 
 Nothing else from the laptop's `engagebot-droid` folder needs to go on the
 Pi — everything else (`classroom_session.py`, `enroll_student.py`, the
@@ -154,6 +155,28 @@ Finish → reboot when it asks.
 
 ### 4b. Install the background server as a systemd service
 
+First, the heartbeat settings. The server reports to the EngageBot backend
+every minute, so the admin web app's Droid Management page shows this droid
+as online, with its temperature, Wi-Fi, power and camera/mic status (and
+battery, if the Pi can read one — a plain USB power bank can't be read).
+
+1. In the admin web app, open **Droids** and note this droid's ID, e.g.
+   `DRD-001`. Add the droid there first if it isn't listed.
+2. On the Pi:
+   ```bash
+   cd /home/pi/engagebot-droid
+   cp pi.env.example pi.env
+   nano pi.env
+   ```
+   Fill in `API_BASE` (the backend's address, ending in `/api`), `DROID_ID`
+   and `DROID_API_KEY` (ask whoever manages the backend; it must match the
+   backend exactly). Save with `Ctrl+O`, `Enter`, `Ctrl+X`.
+3. Keep the key private: `chmod 600 pi.env`
+
+Skip this and everything else still works; the droid just shows as offline.
+
+Then install the service:
+
 ```bash
 sudo cp /home/pi/engagebot-droid/pi_setup/droid-stream.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -165,7 +188,13 @@ sudo systemctl start droid-stream.service
 ```bash
 sudo systemctl status droid-stream.service
 ```
-Should say `active (running)` in green. If your Pi username isn't `pi`,
+Should say `active (running)` in green, and the log lines should include
+`Heartbeat on: DRD-001 -> ...`. Within a minute, the droid should show as
+online in the web app's Droid Management page. If the log says
+`Heartbeat rejected: ...` or `Heartbeat failed: ...`, it says why; fix
+`pi.env`, then run `sudo systemctl restart droid-stream.service`.
+
+If your Pi username isn't `pi`,
 or you put the folder somewhere else, edit
 `/etc/systemd/system/droid-stream.service` first (`User=` and
 `WorkingDirectory=` lines) before running the commands above.
@@ -203,7 +232,11 @@ kind of thing that works on the 1st try and fails on the 2nd.
 
 ## 6. Point the laptop at it
 
-Nothing new here if `CAMERA_SOURCE` in `engagebot-droid/.env` on your
+Set `DROID_ID` in the laptop's `engagebot-droid/.env` to the same ID as in
+`pi.env` (e.g. `DRD-001`), so reports show which droid recorded them.
+`API_BASE` there must point at the same backend as `pi.env`.
+
+Otherwise, nothing new here if `CAMERA_SOURCE` in `engagebot-droid/.env` on your
 laptop already points at `http://<pi-ip>:5001/stream.mjpg` — the laptop
 automatically derives the audio and kiosk-display URLs from that same
 address now, since all three live on the same Pi server.

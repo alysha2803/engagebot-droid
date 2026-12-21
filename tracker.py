@@ -74,6 +74,11 @@ class IoUTracker:
         self._tracks = {}
         self._next_id = 1
 
+    def reset(self):
+        """Forgets every current track, e.g. when a video cuts to another shot.
+        IDs keep counting up, so an old ID is never reused for a new face."""
+        self._tracks = {}
+
     def update(self, detections):
         """`detections` is a list of bboxes (x0, y0, x1, y1) for this frame.
         Returns the list of Track objects currently alive, in the same order

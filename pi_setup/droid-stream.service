@@ -17,6 +17,10 @@ After=network.target
 Type=simple
 User=pi
 WorkingDirectory=/home/pi/engagebot-droid
+# Heartbeat settings (API_BASE, DROID_ID, DROID_API_KEY). The leading "-"
+# means the service still starts if the file is missing; it just won't
+# send heartbeats.
+EnvironmentFile=-/home/pi/engagebot-droid/pi.env
 ExecStart=/usr/bin/python3 /home/pi/engagebot-droid/pi_stream_server.py
 Restart=on-failure
 RestartSec=3

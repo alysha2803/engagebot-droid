@@ -5,3 +5,9 @@ __pycache__/
 
 # Downloaded model weights (13MB) -- see models/README.md for the fetch command
 models/*.onnx
+
+# Drama clips used for testing (copyrighted) and their labelled copies
+clips/
+
+# Pi settings (holds the droid key)
+pi.env

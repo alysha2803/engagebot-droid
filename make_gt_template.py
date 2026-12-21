@@ -14,6 +14,10 @@ you're not confident in, since a human's own doubtful dreamed-up "ground
 truth" imposed as if it were the true label would quietly corrupt the whole
 evaluation.
 
+People scored with run_on_video.py --anonymous only get label points between
+their own first and last sighting, since a "Person N" ends at a camera cut.
+For short clips use a small interval, e.g. --interval 3.
+
 Usage:
     python make_gt_template.py predictions.csv --out ground_truth_template.csv --interval 10
 """
@@ -38,12 +42,21 @@ def main():
     students = sorted({r["student_name"] for r in rows if r["student_name"]})
     max_t = max(float(r["elapsed_seconds"]) for r in rows)
 
+    spans = {}   # anonymous name -> (first seen, last seen)
+    for r in rows:
+        if r["student_id"].startswith("track-"):
+            seen = float(r["elapsed_seconds"])
+            first, last = spans.get(r["student_name"], (seen, seen))
+            spans[r["student_name"]] = (min(first, seen), max(last, seen))
+
     template_rows = []
-    t = 0.0
-    while t <= max_t:
-        for name in students:
+    for name in students:
+        # Half a second in, so the first point isn't on the cut itself.
+        t, end = (spans[name][0] + 0.5, spans[name][1]) if name in spans else (0.0, max_t)
+        while t <= end:
             template_rows.append({"elapsed_seconds": round(t, 1), "student_name": name, "true_level": ""})
-        t += args.interval
+            t += args.interval
+    template_rows.sort(key=lambda r: r["elapsed_seconds"])
 
     with open(args.out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["elapsed_seconds", "student_name", "true_level"])
