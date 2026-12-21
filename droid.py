@@ -74,7 +74,7 @@ _MOUTH_RIGHT = 291
 EAR_DROWSY  = 0.22   # eyes half-closed
 MAR_YAWN    = 0.50   # mouth wide open
 
-PITCH_DOWN  = -12    # degrees — looking at desk / phone
+PITCH_DOWN  =  12    # degrees — looking at desk / phone (positive pitch = head tilted DOWN)
 YAW_SIDE    =  20    # degrees — slightly turned
 YAW_AWAY    =  35    # degrees — clearly looking away
 
@@ -130,7 +130,8 @@ def _mar(lm, w, h):
 
 
 def _head_pose(lm, w, h):
-    """Returns (pitch, yaw) in degrees using solvePnP."""
+    """Returns (pitch, yaw) in degrees using solvePnP. Pitch is positive when
+    the head tilts down and negative when it tilts up."""
     pts2d = np.array(
         [[lm[i].x * w, lm[i].y * h] for i in _HEAD_LAND_IDS],
         dtype=np.float64,
@@ -172,7 +173,7 @@ def classify(pitch, yaw, ear_avg, mar_val):
         pose = "away"
     elif abs(yaw) >= YAW_SIDE:
         pose = "side"
-    elif pitch <= PITCH_DOWN:
+    elif pitch >= PITCH_DOWN:
         pose = "down"
     else:
         pose = "forward"
@@ -260,6 +261,39 @@ mar_display     = 0.0
 # ─────────────────────────────────────────────────────────────────────────────
 # API client
 # ─────────────────────────────────────────────────────────────────────────────
+
+# How long to wait for the backend to wake up before giving up. The free Render
+# plan puts the backend to sleep after 15 quiet minutes, and the first request
+# then takes 30-60 seconds while it starts again.
+WAKE_TIMEOUT_SECONDS = int(os.getenv("WAKE_TIMEOUT_SECONDS", "120"))
+
+
+def wake_backend(api_base=API_BASE, max_wait=WAKE_TIMEOUT_SECONDS):
+    """Calls /health until the backend answers, so a sleeping backend has time
+    to start before login. Returns True once it answers, False if it never did.
+    Normal requests keep their short timeout, so a slow network can't freeze
+    the camera loop for long during a lesson."""
+    deadline = time.time() + max_wait
+    print("  Connecting to the EngageBot server … ", end="", flush=True)
+    waited = False
+    while True:
+        try:
+            r = httpx.get(f"{api_base}/health", timeout=20)
+            if r.status_code == 200:
+                print("OK")
+                return True
+        except httpx.HTTPError:
+            pass
+        if time.time() >= deadline:
+            print("FAILED")
+            print(f"  No answer from {api_base} after {max_wait}s. Check the address in .env "
+                  f"(API_BASE) and the internet connection.")
+            return False
+        if not waited:
+            print("\n  The server is starting up (this can take up to a minute) … ", end="", flush=True)
+            waited = True
+        time.sleep(5)
+
 
 class EngageBotAPI:
     def __init__(self):
@@ -474,7 +508,9 @@ def setup(api):
     email    = _ask("Teacher email",    DEFAULT_EMAIL    or None)
     password = _ask("Teacher password", DEFAULT_PASSWORD or None)
 
-    print("\n  Logging in … ", end="", flush=True)
+    if not wake_backend():
+        sys.exit(1)
+    print("  Logging in … ", end="", flush=True)
     try:
         api.login(email, password)
     except httpx.HTTPStatusError as e:

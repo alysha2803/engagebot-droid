@@ -67,7 +67,7 @@ load_dotenv()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from droid import (
     _LEFT_EYE, _RIGHT_EYE, _ear, _mar, _head_pose, classify, score_to_level,
-    CAMERA_SOURCE as DEFAULT_CAMERA_SOURCE, EngageBotAPI,
+    CAMERA_SOURCE as DEFAULT_CAMERA_SOURCE, EngageBotAPI, wake_backend,
 )
 from face_embedding import FaceEmbedder, five_points_from_mediapipe
 from face_recognizer import FaceRecognizer
@@ -88,7 +88,7 @@ FACE_WEIGHT             = float(os.getenv("FACE_WEIGHT", "0.6"))   # face vs bod
 POST_INTERVAL           = 30     # seconds between live API updates
 LED_UPDATE_INTERVAL     = 5      # seconds between LED colour updates (faster than the report flush -- it's a live ambient indicator)
 TIMELINE_INTERVAL       = 5      # seconds between timeline sample points
-DROID_ID                = "classroom-prototype"
+DROID_ID                = os.getenv("DROID_ID", "classroom-prototype")   # e.g. DRD-001 from Droid Management
 DISTRACTED_CUTOFF       = 0.35
 
 # Quality gating for identity decisions (NOT for face/body scoring, which
@@ -192,7 +192,9 @@ def setup(api):
 
     email = _ask("Teacher email", DEFAULT_EMAIL or None)
     password = _ask("Teacher password", DEFAULT_PASSWORD or None)
-    print("\n  Logging in … ", end="", flush=True)
+    if not wake_backend():
+        sys.exit(1)
+    print("  Logging in … ", end="", flush=True)
     api.login(email, password)
     print("OK")
 
