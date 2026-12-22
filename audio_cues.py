@@ -26,6 +26,7 @@ class is what the real classroom_session.py uses.
 """
 import threading
 import time
+from collections import deque
 
 import httpx
 import numpy as np
@@ -81,6 +82,9 @@ class NoiseMonitor:
         self._stream_url = stream_url
         self._counts = {"quiet": 0, "moderate": 0, "loud": 0}
         self._last_level = "quiet"
+        # (loudness 0-1, was it quiet) per window, for research_upload.py. Numbers
+        # only, never audio; capped so it can't grow if nobody collects them.
+        self._energies = deque(maxlen=600)
         self._lock = threading.Lock()
         self._running = False
         self._thread = None
@@ -105,8 +109,10 @@ class NoiseMonitor:
                         while len(buffer) >= self._ANALYSIS_BYTES:
                             block, buffer = buffer[:self._ANALYSIS_BYTES], buffer[self._ANALYSIS_BYTES:]
                             pcm = np.frombuffer(block, dtype=np.int16)
-                            level, _ = classify_noise(rms_dbfs(pcm))
+                            dbfs = rms_dbfs(pcm)
+                            level, _ = classify_noise(dbfs)
                             with self._lock:
+                                self._energies.append((10 ** (dbfs / 20), level == "quiet"))
                                 self._counts[level] += 1
                                 self._last_level = level
             except Exception as exc:
@@ -116,6 +122,13 @@ class NoiseMonitor:
 
     def stop(self):
         self._running = False
+
+    def take_energies(self):
+        """Returns the readings since the last call and clears them."""
+        with self._lock:
+            readings = list(self._energies)
+            self._energies.clear()
+            return readings
 
     def current_level(self):
         with self._lock:

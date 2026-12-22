@@ -6,7 +6,8 @@ covering the WHOLE class (not a single pre-selected student like droid.py's
 prototype).
 
 Pipeline per frame:
-    MediaPipe (detect all faces + landmarks)
+    StudentReader (student_reader.py): YOLOv8-Pose finds every person, then
+    MediaPipe reads each face from an enlarged crop, so far-away students count too
         -> IoUTracker (persist an identity across frames without
            re-running recognition every single frame)
         -> FaceRecognizer, re-checked every RECOGNITION_INTERVAL_FRAMES per
@@ -22,13 +23,12 @@ Pipeline per frame:
            confidence occasionally grows that identity's reference set
            (continual enrollment, cooldown-limited) -- see
            face_recognizer.py / enrollment_augment.py for the full reasoning.
-        -> classify() from droid.py (pose/expression -> face score)
-    YOLOv8-Pose (detect all person boxes + keypoints)
-        -> matched to the same face tracks by bbox containment
-        -> classify_body() from body_cues.py (posture -> body score)
-    fuse_student_score() from fusion.py blends face + body into the final
-    per-frame score (see fusion.py for why it's a weighted blend, not a
-    trained model). class_engagement_summary() then turns everyone's
+        -> StudentWindow (student_states.py): the last few seconds decide the
+           state -- focused / engaged / distracted / spacing_out / sleepy /
+           anxious -- and the state sets the score. Same code clip_lab.py tests.
+        -> classify() / classify_body() still fill the report's head pose,
+           expression and posture breakdowns.
+    class_engagement_summary() then turns everyone's
     session-average score into the whole-class picture (a breakdown by
     level, not just a single hiding-the-bimodal-case average).
     NoiseMonitor streams audio from the Pi's mic (pi_stream_server.py's
@@ -57,16 +57,14 @@ from urllib.parse import urlparse
 
 import cv2
 import httpx
-import mediapipe as mp
 import numpy as np
 from dotenv import load_dotenv
-from ultralytics import YOLO
 
 load_dotenv()
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from droid import (
-    _LEFT_EYE, _RIGHT_EYE, _ear, _mar, _head_pose, classify, score_to_level,
+    classify, score_to_level,
     CAMERA_SOURCE as DEFAULT_CAMERA_SOURCE, EngageBotAPI, wake_backend,
 )
 from face_embedding import FaceEmbedder, five_points_from_mediapipe
@@ -74,8 +72,11 @@ from face_recognizer import FaceRecognizer
 from tracker import IoUTracker
 from body_cues import classify_body
 from audio_cues import NoiseMonitor
-from fusion import fuse_student_score, class_engagement_summary
+from fusion import class_engagement_summary
+from student_reader import StudentReader
+from student_states import PostureModel, RoomDirection, StudentWindow, STATE_SCORE
 from led_controller import LEDClient
+import research_upload
 
 API_BASE               = os.getenv("API_BASE", "http://localhost:5000/api")
 CAMERA_SOURCE           = os.getenv("CAMERA_SOURCE", DEFAULT_CAMERA_SOURCE)
@@ -83,12 +84,11 @@ DEFAULT_EMAIL           = os.getenv("DROID_EMAIL", "")
 DEFAULT_PASSWORD        = os.getenv("DROID_PASSWORD", "")
 MAX_FACES               = int(os.getenv("MAX_FACES", "25"))
 RECOGNITION_INTERVAL    = int(os.getenv("RECOGNITION_INTERVAL_FRAMES", "10"))
-BODY_EVERY_N_FRAMES     = int(os.getenv("BODY_PROCESS_EVERY_N_FRAMES", "1"))
-FACE_WEIGHT             = float(os.getenv("FACE_WEIGHT", "0.6"))   # face vs body blend
 POST_INTERVAL           = 30     # seconds between live API updates
 LED_UPDATE_INTERVAL     = 5      # seconds between LED colour updates (faster than the report flush -- it's a live ambient indicator)
 TIMELINE_INTERVAL       = 5      # seconds between timeline sample points
 DROID_ID                = os.getenv("DROID_ID", "classroom-prototype")   # e.g. DRD-001 from Droid Management
+DROID_API_KEY           = os.getenv("DROID_API_KEY", "")   # only needed for research upload
 DISTRACTED_CUTOFF       = 0.35
 
 # Quality gating for identity decisions (NOT for face/body scoring, which
@@ -112,12 +112,10 @@ AUTO_ENROLL_ENABLED    = os.getenv("AUTO_ENROLL_ENABLED", "1") != "0"
 # reference set in a wrong direction.
 GROWTH_MIN_SCORE        = float(os.getenv("GROWTH_MIN_SCORE", "0.75"))
 GROWTH_COOLDOWN_SECONDS = float(os.getenv("GROWTH_COOLDOWN_SECONDS", "60"))
-MIN_FACE_CONTAINMENT    = 0.5    # fraction of the face bbox that must sit inside a YOLO person box to count as a match
 
 _COL_GREEN = (50, 205, 120)
 _COL_ORANGE = (0, 165, 255)
 _COL_RED = (60, 80, 220)
-_COL_GRAY = (130, 130, 130)
 _COL_WHITE = (255, 255, 255)
 _COL_DARK = (30, 30, 30)
 _LEVEL_COLOUR = {"high": _COL_GREEN, "medium": _COL_ORANGE, "low": _COL_RED}
@@ -141,21 +139,26 @@ class StudentAggregator:
         self.pose_counts = {}
         self.expr_counts = {}
         self.posture_counts = {}
+        self.state_counts = {}
         self.ear_samples = []
         self.mar_samples = []
         self.timeline = []
         self.last_tl_t = -TIMELINE_INTERVAL
 
-    def record(self, elapsed, score, pose, expr, ear, mar, posture=None):
+    def record(self, elapsed, score, state, posture, face=None):
+        """`face` is (pose, expr, ear, mar), or None when the face couldn't be read."""
         self.all_scores.append(score)
         if score < DISTRACTED_CUTOFF:
             self.all_distracted += 1
-        self.pose_counts[pose] = self.pose_counts.get(pose, 0) + 1
-        self.expr_counts[expr] = self.expr_counts.get(expr, 0) + 1
+        self.state_counts[state] = self.state_counts.get(state, 0) + 1
+        if face:
+            pose, expr, ear, mar = face
+            self.pose_counts[pose] = self.pose_counts.get(pose, 0) + 1
+            self.expr_counts[expr] = self.expr_counts.get(expr, 0) + 1
+            self.ear_samples.append(ear)
+            self.mar_samples.append(mar)
         if posture:
             self.posture_counts[posture] = self.posture_counts.get(posture, 0) + 1
-        self.ear_samples.append(ear)
-        self.mar_samples.append(mar)
         if elapsed >= self.last_tl_t + TIMELINE_INTERVAL:
             self.timeline.append({"t": elapsed, "score": int(score * 100)})
             self.last_tl_t = elapsed
@@ -169,6 +172,7 @@ class StudentAggregator:
         total_pose = sum(self.pose_counts.values()) or 1
         total_expr = sum(self.expr_counts.values()) or 1
         total_posture = sum(self.posture_counts.values()) or 1
+        total_state = sum(self.state_counts.values()) or 1
         return {
             "studentId": self.student_id,
             "studentName": self.name,
@@ -181,6 +185,7 @@ class StudentAggregator:
             "poseDistribution": {k: round(v / total_pose * 100) for k, v in self.pose_counts.items()},
             "expressionDistribution": {k: round(v / total_expr * 100) for k, v in self.expr_counts.items()},
             "postureDistribution": {k: round(v / total_posture * 100) for k, v in self.posture_counts.items()},
+            "stateDistribution": {k: round(v / total_state * 100) for k, v in self.state_counts.items()},
             "timeline": list(self.timeline),
         }
 
@@ -298,52 +303,6 @@ def _pi_base_url(camera_source):
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def _face_bbox(lm, w, h, pad=0.15):
-    xs = [p.x for p in lm]
-    ys = [p.y for p in lm]
-    x0, x1 = min(xs) * w, max(xs) * w
-    y0, y1 = min(ys) * h, max(ys) * h
-    pw, ph = (x1 - x0) * pad, (y1 - y0) * pad
-    return int(x0 - pw), int(y0 - ph), int(x1 + pw), int(y1 + ph)
-
-
-def _containment(face_bbox, body_bbox):
-    """Fraction of `face_bbox` that lies inside `body_bbox`. A face box is
-    much smaller than the full-body YOLO box it belongs to, so IoU would be
-    tiny even for a correct match -- containment is the right metric here."""
-    fx0, fy0, fx1, fy1 = face_bbox
-    bx0, by0, bx1, by1 = body_bbox
-    ix0, iy0 = max(fx0, bx0), max(fy0, by0)
-    ix1, iy1 = min(fx1, bx1), min(fy1, by1)
-    iw, ih = max(0, ix1 - ix0), max(0, iy1 - iy0)
-    inter = iw * ih
-    face_area = max(0, fx1 - fx0) * max(0, fy1 - fy0)
-    return inter / face_area if face_area > 0 else 0.0
-
-
-def _match_tracks_to_bodies(tracks, body_boxes):
-    """Greedy best-containment match between each face track and a YOLO
-    person box, so body keypoints get attributed to the right (already
-    face-recognized) student rather than guessed by detection order."""
-    pairs = []
-    for ti, track in enumerate(tracks):
-        for bi, bbox in enumerate(body_boxes):
-            c = _containment(track.bbox, bbox)
-            if c >= MIN_FACE_CONTAINMENT:
-                pairs.append((c, ti, bi))
-    pairs.sort(reverse=True)
-
-    assigned = {}
-    used_tracks, used_bodies = set(), set()
-    for c, ti, bi in pairs:
-        if ti in used_tracks or bi in used_bodies:
-            continue
-        assigned[ti] = bi
-        used_tracks.add(ti)
-        used_bodies.add(bi)
-    return assigned
-
-
 def main():
     api = EngageBotAPI()
     teacher_name, schedule = setup(api)
@@ -362,7 +321,11 @@ def main():
 
     embedder = FaceEmbedder()
     tracker = IoUTracker()
-    pose_model = YOLO("yolov8n-pose.pt")
+    reader = StudentReader()
+    posture_model = PostureModel()
+    room = RoomDirection()
+    phones_at = 0.0
+    windows = {}   # track id -> (StudentWindow, when last seen)
     noise_monitor = NoiseMonitor(f"{pi_base}/audio.pcm" if pi_base else None)
     noise_monitor.start()
     led_client = LEDClient(pi_base)   # None when no Pi -- LEDClient handles that itself
@@ -393,10 +356,29 @@ def main():
         print(f"ERROR: could not open camera source ({camera_source}).")
         sys.exit(1)
 
-    face_mesh = mp.solutions.face_mesh.FaceMesh(
-        max_num_faces=MAX_FACES, refine_landmarks=True,
-        min_detection_confidence=0.5, min_tracking_confidence=0.5,
-    )
+    # Off unless RESEARCH_UPLOAD=1 in .env -- see research_upload.py
+    recorder, uploader = None, None
+    if research_upload.is_enabled():
+        try:
+            class_students = api.students(class_group)
+        except Exception as exc:
+            print(f"  [WARN] Research upload: off for this lesson, couldn't get the class list ({exc}).")
+        else:
+            recorder, uploader = research_upload.start(
+                API_BASE, DROID_API_KEY, report_id, class_group, class_students, noise_monitor, DROID_ID, CAMERA_SOURCE)
+    else:
+        print("  Research upload: off (set RESEARCH_UPLOAD=1 in .env for real lessons).")
+
+    def record_research(action, *args):
+        # Research data is a bonus: a problem with it must never stop a lesson.
+        nonlocal recorder
+        if recorder is None:
+            return None
+        try:
+            return getattr(recorder, action)(*args)
+        except Exception as exc:
+            print(f"  [WARN] Research upload stopped for this lesson: {exc}")
+            recorder = None
 
     def flush(final=False):
         if not aggregators and not final:
@@ -420,8 +402,6 @@ def main():
         except Exception as exc:
             print(f"  [WARN] API update failed: {exc}")
 
-    frame_i = 0
-    last_body_kps, last_body_boxes = [], []
     last_led_update = 0.0
 
     try:
@@ -433,39 +413,33 @@ def main():
 
             frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
-            frame_i += 1
             elapsed = int(time.time() - start_ts)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = face_mesh.process(rgb)
-
-            landmark_sets = result.multi_face_landmarks or []
-            bboxes = [_face_bbox(lm_obj.landmark, w, h) for lm_obj in landmark_sets]
-            tracks = tracker.update(bboxes)
-
-            if frame_i % BODY_EVERY_N_FRAMES == 0:
-                pose_result = pose_model(frame, verbose=False)[0]
-                if pose_result.keypoints is not None and len(pose_result.keypoints.data):
-                    last_body_kps = pose_result.keypoints.data.cpu().numpy()
-                    last_body_boxes = [tuple(b) for b in pose_result.boxes.xyxy.cpu().numpy().astype(int)]
-                else:
-                    last_body_kps, last_body_boxes = [], []
-            body_matches = _match_tracks_to_bodies(tracks, last_body_boxes)
+            record_research("start_frame", frame.shape)
+            students = [st for st in reader.read(frame) if st.readable][:MAX_FACES]
+            tracks = tracker.update([st.box for st in students])
 
             now_ts = time.time()
-            for ti, (track, lm_obj) in enumerate(zip(tracks, landmark_sets)):
-                lm = lm_obj.landmark
+            room.add(now_ts, {tr.id: st.direction for tr, st in zip(tracks, students) if st.direction is not None})
+            facing = room.value()
+            if now_ts - phones_at >= 1.0:
+                reader.check_phones(frame, students)
+                phones_at = now_ts
+            windows = {tid: v for tid, v in windows.items() if now_ts - v[1] < 5}
+            state_now = {}   # for the header
+            for track, st in zip(tracks, students):
+                lm, face_box = st.landmarks, st.face_box
+                window = windows[track.id][0] if track.id in windows else StudentWindow()
+                windows[track.id] = (window, now_ts)
+                window.add(now_ts, st, posture_model(st.features), facing)
+                answer = window.state()   # None until they've been watched for a few seconds
 
-                ear_avg = (_ear(lm, _LEFT_EYE, w, h) + _ear(lm, _RIGHT_EYE, w, h)) / 2.0
-                mar_val = _mar(lm, w, h)
-                pitch, yaw = _head_pose(lm, w, h)
-                pose, expr, face_score = classify(pitch, yaw, ear_avg, mar_val)
-
-                # Quality gate for IDENTITY decisions only -- scoring above
-                # still runs on every face regardless of angle/size.
-                tx0, ty0, tx1, ty1 = track.bbox
+                # Quality gate for IDENTITY decisions only -- the state above
+                # works for every student regardless of angle/size.
                 face_quality_ok = (
-                    min(tx1 - tx0, ty1 - ty0) >= MIN_FACE_SIZE_FOR_RECOGNITION
-                    and abs(yaw) <= MAX_YAW_FOR_RECOGNITION
+                    face_box is not None
+                    and min(face_box[2] - face_box[0], face_box[3] - face_box[1]) >= MIN_FACE_SIZE_FOR_RECOGNITION
+                    and abs(st.yaw) <= MAX_YAW_FOR_RECOGNITION
                 )
 
                 if track.frames_since_recognition >= RECOGNITION_INTERVAL and face_quality_ok:
@@ -479,37 +453,40 @@ def main():
                             track.register_vote(match.student_id, match.name)
                             maybe_grow_identity(identity_client, recognizer, track, match, emb, now_ts)
                         elif AUTO_ENROLL_ENABLED:
-                            new_id, new_name = auto_enroll_face(identity_client, class_group, emb, frame, track.bbox)
+                            new_id, new_name = auto_enroll_face(identity_client, class_group, emb, frame, face_box)
                             if new_id:
                                 recognizer.add_candidate(new_id, new_name, [emb])
                                 track.register_vote(new_id, new_name)
 
-                # Body cues (Phase 3): only if this track matched a YOLO person box this frame.
-                posture = None
-                final_score = face_score
-                if ti in body_matches:
-                    kps = last_body_kps[body_matches[ti]]
-                    posture, body_score, shoulder_w = classify_body(kps, track.body_baseline)
-                    if shoulder_w and posture == "neutral":
-                        track.body_baseline = shoulder_w if track.body_baseline is None else (0.9 * track.body_baseline + 0.1 * shoulder_w)
-                    track.body_posture, track.body_score = posture, body_score
-                    final_score = fuse_student_score(face_score, body_score, FACE_WEIGHT)
+                posture, _, shoulder_w = classify_body(st.keypoints, track.body_baseline)
+                if shoulder_w and posture == "neutral":
+                    track.body_baseline = shoulder_w if track.body_baseline is None else (0.9 * track.body_baseline + 0.1 * shoulder_w)
+                face = None
+                if lm is not None:
+                    pose, expr, _ = classify(st.pitch, st.yaw, st.ear, st.mar)
+                    face = (pose, expr, st.ear, st.mar)
 
-                level = score_to_level(final_score)
+                col, label = _COL_WHITE, track.student_name or "Unknown"
+                if answer:
+                    state, confidence, _, _ = answer
+                    score = STATE_SCORE[state]
+                    state_now[state] = state_now.get(state, 0) + 1
+                    col = _LEVEL_COLOUR.get(score_to_level(score), _COL_WHITE)
+                    label += f"  {state.replace('_', ' ')} {int(confidence * 100)}%"
 
                 if track.student_id:
-                    agg = aggregators.get(track.student_id)
-                    if agg is None:
-                        agg = StudentAggregator(track.student_id, track.student_name)
-                        aggregators[track.student_id] = agg
-                    agg.record(elapsed, final_score, pose, expr, ear_avg, mar_val, posture)
-                    col = _LEVEL_COLOUR.get(level, _COL_WHITE)
-                    label = f"{track.student_name}  {int(final_score*100)}%"
-                    if posture:
-                        label += f"  [{posture}]"
-                else:
-                    col = _COL_GRAY
-                    label = "Unknown"
+                    if answer:
+                        agg = aggregators.get(track.student_id)
+                        if agg is None:
+                            agg = StudentAggregator(track.student_id, track.student_name)
+                            aggregators[track.student_id] = agg
+                        agg.record(elapsed, score, state, posture, face)
+
+                    person = record_research("person_id", track.student_id,
+                                             recognizer.kind_of(track.student_id) == "pending")
+                    if lm is not None:
+                        record_research("add_face", person, rgb, face_box, st.pitch, st.yaw)
+                    record_research("add_body", person, st.keypoints, st.box, posture)
 
                 x0, y0, x1, y1 = track.bbox
                 cv2.rectangle(frame, (x0, y0), (x1, y1), col, 2)
@@ -524,6 +501,8 @@ def main():
                 led_client.set_level(score_to_level(class_avg_now))
                 last_led_update = time.time()
             header = f"Students seen: {len(aggregators)}   class avg: {int(class_avg_now*100)}%   noise: {noise_monitor.current_level()}"
+            if state_now:
+                header += "   |   " + "  ".join(f"{k.replace('_', ' ')}: {v}" for k, v in sorted(state_now.items()))
             cv2.rectangle(frame, (0, 0), (w, 28), _COL_DARK, -1)
             cv2.putText(frame, header, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, _COL_WHITE, 1)
 
@@ -535,7 +514,7 @@ def main():
                 flush()
                 last_flush = time.time()
     finally:
-        face_mesh.close()
+        reader.close()
         cap.release()
         cv2.destroyAllWindows()
         noise_monitor.stop()
@@ -543,6 +522,9 @@ def main():
         led_client.close()
         print("\n  Stopping session …")
         flush(final=True)
+        record_research("finish")
+        if uploader is not None:
+            uploader.finish()
         api.close()
         identity_client.close()
         print("  Done.\n")
