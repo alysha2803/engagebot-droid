@@ -1,0 +1,49 @@
+# Settings for find_scenes.py. Order of priority:
+#   command-line flag  >  a film's own `overrides`  >  `defaults`
+# After changing a filter setting, just run the tool again: it reuses the
+# saved measurements, so it is quick, and your labels are kept.
+
+defaults:
+  # --- Measuring (changing these re-processes the video; `device` doesn't) ---
+  shot_threshold: 27.0      # PySceneDetect ContentDetector; lower = more cuts found
+  sample_fps: 1.0           # frames checked per second of a shot (max 4); lower = faster
+  model: yolov8n.pt         # looked up in this folder, then one up; yolov8s.pt is slower but finds more people
+  person_conf: 0.35         # minimum YOLO confidence for a person
+  image_size: 640           # YOLO input size; 960 finds more small people but is slower
+  device: auto              # auto, cpu, or a GPU number such as 0
+
+  # --- Filtering (quick to change) ---
+  min_people: 4.0           # average people per sampled frame
+  max_motion: 3.0           # camera movement, in % of the frame width per second
+  min_duration: 3.0         # seconds, per shot
+  merge_gap: 5.0            # join candidate shots less than this many seconds apart
+  seated_wide_only: false   # also require small, seated-looking people
+  max_box_height: 0.55      # for seated_wide_only: median person height / frame height
+  max_box_aspect: 2.2       # for seated_wide_only: median person height / width (standing people are taller)
+
+  # --- shot_type_guess, from median person height / frame height ---
+  wide_below: 0.45
+  close_above: 0.80
+
+# Filenames are matched to these, ignoring accents, punctuation and case.
+# Example of tuning one film:
+#   - title: Bad Genius
+#     country: Thailand
+#     overrides: {min_people: 6, max_motion: 5}
+titles:
+  - {title: Talentime, country: Malaysia}
+  - {title: Mukhsin, country: Malaysia}
+  - {title: Sepet, country: Malaysia}
+  - {title: Adiwiraku, country: Malaysia}
+  - {title: Laskar Pelangi, country: Indonesia, aliases: [The Rainbow Troops]}
+  - {title: "Ada Apa Dengan Cinta?", country: Indonesia, aliases: [AADC]}
+  - {title: Dilan 1990, country: Indonesia}
+  - {title: Negeri 5 Menara, country: Indonesia}
+  - {title: Bad Genius, country: Thailand}
+  - {title: "Hormones: The Series", country: Thailand, aliases: [Hormones]}
+  - {title: Teacher's Diary, country: Thailand}
+  - {title: I Not Stupid, country: Singapore}
+  - {title: I Not Stupid Too, country: Singapore}
+  - {title: Senior High, country: Philippines}
+  - {title: Diary ng Panget, country: Philippines}
+  - {title: Mat Biec, country: Vietnam, aliases: [Dreamy Eyes]}
