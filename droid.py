@@ -46,7 +46,7 @@ DEFAULT_PASSWORD = os.getenv("DROID_PASSWORD", "")
 # MediaPipe landmark indices
 # ─────────────────────────────────────────────────────────────────────────────
 
-# 6-point face model for solvePnP head pose (matched to generic 3-D geometry)
+# 6-point face model for head pose (matched to generic 3-D geometry)
 _HEAD_LAND_IDS = [4, 152, 263, 33, 287, 57]
 _HEAD_3D = np.array([
     [  0.0,    0.0,    0.0],   # 4   nose tip
@@ -56,6 +56,11 @@ _HEAD_3D = np.array([
     [-150.0, -150.0, -125.0],  # 287 left mouth corner
     [ 150.0, -150.0, -125.0],  # 57  right mouth corner
 ], dtype=np.float64)
+
+# The same model in image directions (x right, y down, z away from the camera).
+# Depth is scaled so the angles match faces turned by known amounts.
+_HEAD_DEPTH_SCALE = 1.45
+_HEAD_FIT = np.linalg.pinv((_HEAD_3D.mean(0) - _HEAD_3D) * [1, 1, _HEAD_DEPTH_SCALE])
 
 # Eye aspect ratio — 6 landmarks per eye
 _LEFT_EYE  = [362, 385, 387, 263, 373, 380]
@@ -130,21 +135,30 @@ def _mar(lm, w, h):
 
 
 def _head_pose(lm, w, h):
-    """Returns (pitch, yaw) in degrees using solvePnP. Pitch is positive when
-    the head tilts down and negative when it tilts up."""
+    """Returns (pitch, yaw) in degrees. Pitch is positive when the head tilts
+    down and negative when it tilts up; yaw is 0 when facing the camera.
+
+    Fits the 3-D face model to the landmarks by least squares, treating the face
+    as small next to its distance from the camera. This replaced cv2.solvePnP,
+    which has two near-equal answers for a face that's partly turned and jumped
+    between them (e.g. -3 and -49 degrees for a student sitting still), and which
+    also read students at the sides of the picture as turned away."""
     pts2d = np.array(
         [[lm[i].x * w, lm[i].y * h] for i in _HEAD_LAND_IDS],
         dtype=np.float64,
     )
-    cam = np.array([[w, 0, w / 2], [0, w, h / 2], [0, 0, 1]], dtype=np.float64)
-    ok, rvec, _ = cv2.solvePnP(
-        _HEAD_3D, pts2d, cam, np.zeros((4, 1)),
-        flags=cv2.SOLVEPNP_ITERATIVE,
-    )
-    if not ok:
+    fit = _HEAD_FIT @ (pts2d - pts2d.mean(0))      # (3, 2): where the face's own axes point in the image
+    right, down = fit[:, 0], fit[:, 1]
+    size = np.linalg.norm(right)
+    if size < 1e-9:
         return 0.0, 0.0
-    rmat, _ = cv2.Rodrigues(rvec)
-    angles, *_ = cv2.RQDecomp3x3(rmat)
+    right = right / size
+    down = down - right * (right @ down)
+    size = np.linalg.norm(down)
+    if size < 1e-9:
+        return 0.0, 0.0
+    down = down / size
+    angles, *_ = cv2.RQDecomp3x3(np.array([right, down, np.cross(right, down)]))
     return angles[0], angles[1]   # pitch, yaw
 
 

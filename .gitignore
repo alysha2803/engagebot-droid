@@ -8,6 +8,10 @@ models/*.onnx
 
 # Drama clips used for testing (copyrighted) and their labelled copies
 clips/
+clip_results/
+
+# Research segments waiting to be sent (anonymous, but still student data)
+research_outbox/
 
 # Pi settings (holds the droid key)
 pi.env

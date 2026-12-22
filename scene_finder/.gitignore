@@ -1,0 +1,7 @@
+# Copyrighted footage, thumbnails, clips and model weights stay on this computer
+output/
+videos/
+*.pt
+*.mp4
+*.mkv
+.venv_gpu/
