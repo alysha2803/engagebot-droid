@@ -3,7 +3,7 @@ for now just basic camera, but it uses raspberry pi camera and syncs with db and
 ## What the droid decides
 
 For each student, from the last few seconds: `focused`, `engaged` (hand up), `distracted`
-(turned away or on a phone), `spacing_out`, `sleepy` or `anxious`. The rules and their limits are at the top of `student_states.py`.
+(turned away, on a phone, or chatting with someone beside them), `spacing_out`, `sleepy` or `anxious`. The rules and their limits are at the top of `student_states.py`.
 `anxious` only means possible cues (restless, touching the face, glancing around). A camera
 can't tell how someone feels, so treat it as "worth a check".
 
@@ -11,6 +11,7 @@ can't tell how someone feels, so treat it as "worth a check".
 - `models/posture_model.json` is the trained posture model; `train_posture.py` makes it
 - `yolov8n.pt` spots phones in hands (downloaded automatically if it's missing)
 - `student_states.py` turns several seconds of posture and movement into a state
+- `live_view.py` keeps the live picture smooth while the detection runs behind it; it only changes what is shown
 - `classroom_session.py` (live) and `clip_lab.py` (tests) both use these, so what is tested is what runs
 
 ## Testing on videos

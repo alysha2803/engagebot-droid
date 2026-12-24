@@ -135,6 +135,21 @@ def mirror(kps, width):
     return out
 
 
+class PhoneTurns:
+    """Whose turn it is for the phone check. Checking everyone at once made the live picture stall."""
+
+    def __init__(self):
+        self._checked = {}      # track id -> when
+
+    def pick(self, now, tracks, students):
+        """The students to check in this frame: a few at a time, each about once a second."""
+        self._checked = {k: v for k, v in self._checked.items() if now - v < 10}
+        due = [(self._checked.get(k.id, -1e9), i) for i, k in enumerate(tracks) if now - self._checked.get(k.id, -1e9) >= 1.0]
+        turn = [i for _, i in sorted(due)[:-(-len(students) // 5)]]
+        self._checked.update({tracks[i].id: now for i in turn})
+        return [students[i] for i in turn]
+
+
 class StudentReader:
     def __init__(self, person_conf=PERSON_CONF, image_size=640, weights=POSE_WEIGHTS):
         from ultralytics import YOLO

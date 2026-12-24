@@ -3,7 +3,8 @@ Decides what each student is doing from the last few seconds, not one frame.
 
     focused       quietly paying attention: facing forward, or reading / writing
     engaged       actively taking part: hand raised
-    distracted    turned away, using a phone, or looking around again and again
+    distracted    turned away, using a phone, chatting with someone beside them,
+                  or looking around again and again
     spacing_out   facing forward but switched off: face propped on a hand, or
                   eyes drooping
     sleepy        head on the desk, eyes closed, yawning
@@ -43,7 +44,7 @@ STATES = ["focused", "engaged", "distracted", "spacing_out", "sleepy", "anxious"
 STATE_SCORE = {"engaged": 1.0, "focused": 0.85, "anxious": 0.50, "spacing_out": 0.30, "distracted": 0.15, "sleepy": 0.05}
 
 # ── Rules. Change these after looking at `clip_lab.py score` ─────────────────
-WINDOW_SECONDS   = 8.0    # how far back to look
+WINDOW_SECONDS   = 5.0    # how far back to look. 8 was slower to react and no more accurate on film; 4 was less accurate
 MIN_SECONDS      = 2.5    # say nothing until a student has been watched this long
 HAND_UP_SHARE    = 0.25   # hand up for this share of the window -> engaged
 # A wrist this near the middle of the head (shoulder widths) is a hand on the head, not a raised hand:
@@ -64,6 +65,9 @@ FIDGET_SPEED     = 0.45   # hand / head movement, shoulder widths per second
 FACE_TOUCH_SHARE = 0.40
 PROP_SHARE       = 0.70   # face resting on a hand for this share, without fidgeting -> spacing out
 DROOP_SHARE      = 0.30   # eyes closed for this share -> spacing out (SLEEP_SHARE and up -> sleepy)
+MOUTH_MOVES      = 0.04   # mouth opening varies by more than this within 1.5 s -> the mouth is moving
+TALKING_SHARE    = 0.40   # mouth moving for this share, with someone close beside them -> chatting.
+                          # 1-2% of people sitting quietly reach this (DevEmo+ and DAiSEE clips)
 PHONE_SHARE      = 0.40   # phone in hand in this share of the checks -> distracted
 FACING_YAW       = 25     # a face measured within this many degrees isn't turned around, whatever the posture model says
 HEAD_UP          = 0.33   # nose this far above the shoulders (shoulder widths) -> the head isn't on the desk
@@ -120,6 +124,19 @@ class RoomDirection:
         return middle if np.mean(np.abs(usual - middle) <= self.AGREE_WITHIN) >= self.AGREE_SHARE else 0.0
 
 
+def beside_someone(students):
+    """For each student, whether someone about as near to the camera is right next to them."""
+    out = []
+    for a in students:
+        reach = 0.8 * body_frame(a.keypoints, a.box)[1]
+        tall = a.box[3] - a.box[1]
+        out.append(any(
+            b is not a and 0.5 <= (b.box[3] - b.box[1]) / max(tall, 1) <= 2
+            and max(a.box[0], b.box[0]) - min(a.box[2], b.box[2]) <= reach
+            and min(a.box[3], b.box[3]) - max(a.box[1], b.box[1]) >= 0.5 * min(tall, b.box[3] - b.box[1]) for b in students))
+    return out
+
+
 class StudentWindow:
     """The last few seconds of one student. Call add() for each frame they are
     seen in, then state() whenever an answer is needed."""
@@ -129,9 +146,9 @@ class StudentWindow:
         self._seen = deque()
         self._eyes = deque(maxlen=600)      # this student's own eye opening, for "normal"
 
-    def add(self, t, student, posture, facing=0.0):
-        """`student` comes from StudentReader, `posture` from PostureModel and
-        `facing` from RoomDirection."""
+    def add(self, t, student, posture, facing=0.0, beside=False):
+        """`student` comes from StudentReader, `posture` from PostureModel,
+        `facing` from RoomDirection and `beside` from beside_someone()."""
         yaw = None if student.direction is None else student.direction - facing
         kps = student.keypoints
         centre, width = body_frame(kps, student.box)
@@ -164,7 +181,7 @@ class StudentWindow:
             i in points and np.linalg.norm(points[i] - nose) <= 0.45 for i in (L_WRIST, R_WRIST))
         # Looking down or sideways changes how open the eyes look, so skip those.
         frontal = student.ear is not None and student.pitch < 12 and abs(student.yaw) < 25
-        self._seen.append((t, posture, (yaw, student.direction), frontal, (student.ear, student.pitch), student.mar, points, touching, width, student.phone))
+        self._seen.append((t, posture, (yaw, student.direction), frontal, (student.ear, student.pitch), student.mar, points, touching, width, student.phone, beside))
         if frontal:
             self._eyes.append((student.ear, student.pitch))
         while self._seen and t - self._seen[0][0] > self._seconds:
@@ -218,7 +235,18 @@ class StudentWindow:
             "speed": self._speed(s, t),
             "touching_face": float(np.mean([o[7] for o in s])),
             "phone": self._phone([o[9] for o in s if o[9] is not None]),
+            "talking": self._talking(t, [o[5] for o in s]),
+            "beside": float(np.mean([o[10] for o in s])),
         }
+
+    @staticmethod
+    def _talking(t, mouth):
+        """Share of the window with a moving mouth. A mouth held open or shut doesn't count."""
+        seen = np.array([m is not None for m in mouth])
+        if seen.sum() < max(8, 0.4 * len(seen)):
+            return 0.0
+        t, m = t[seen], np.array([v for v in mouth if v is not None])
+        return float(np.mean([np.std(m[np.abs(t - now) <= 0.75]) > MOUTH_MOVES for now in t]))
 
     @staticmethod
     def _phone(checks):
@@ -279,17 +307,22 @@ def decide(m):
     propping = _ramp(m["touching_face"], 0.6 * PROP_SHARE, 1.2 * PROP_SHARE) * (1 - restless)
     drooping = _ramp(m["eyes_closed"], 0.5 * DROOP_SHARE, 1.2 * DROOP_SHARE) * (
         1 - _ramp(m["eyes_closed"], 0.8 * SLEEP_SHARE, 1.2 * SLEEP_SHARE))      # shut for longer is sleepy
+    chatting = _ramp(m.get("talking", 0), 0.5 * TALKING_SHARE, 1.5 * TALKING_SHARE) * _ramp(m.get("beside", 0), 0.3, 0.7)
+    if m["yawning"] or m["p_sleeping"] >= SLEEP_SHARE:
+        chatting = 0.0      # a yawn moves the mouth too
+    shut = m["eyes_closed"] * (1 - chatting)      # someone talking is squinting or laughing, not asleep
     # One cue alone is normal (people scratch their nose); two together count.
     cues = sorted((restless, glancing, touching), reverse=True)
 
     scores = {
-        "engaged": _ramp(m["p_raising_hand"], 0.4 * HAND_UP_SHARE, 1.6 * HAND_UP_SHARE),
-        "sleepy": max(_ramp(max(m["p_sleeping"], m["eyes_closed"]), 0.5 * SLEEP_SHARE, 1.5 * SLEEP_SHARE),
+        # People wave their hands and move about when they chat, so that explains away a hand up or restlessness.
+        "engaged": _ramp(m["p_raising_hand"], 0.4 * HAND_UP_SHARE, 1.6 * HAND_UP_SHARE) * (1 - 0.6 * chatting),
+        "sleepy": max(_ramp(max(m["p_sleeping"], shut), 0.5 * SLEEP_SHARE, 1.5 * SLEEP_SHARE),
                       0.75 if m["yawning"] else 0.0),
         "distracted": max(_ramp(m["turned"], 0.5 * TURNED_SHARE, 1.5 * TURNED_SHARE),
-                          _ramp(m["phone"], 0.5 * PHONE_SHARE, 1.2 * PHONE_SHARE),
+                          _ramp(m["phone"], 0.5 * PHONE_SHARE, 1.2 * PHONE_SHARE), 0.9 * chatting,
                           0.6 * glancing * (1 - touching)),
-        "anxious": 0.9 * (cues[0] + cues[1]) / 2 * (1 - _ramp(m["turned"], 0.4, 0.8)) if cues[1] >= 0.4 else 0.0,
+        "anxious": 0.9 * (cues[0] + cues[1]) / 2 * (1 - _ramp(m["turned"], 0.4, 0.8)) * (1 - chatting) if cues[1] >= 0.4 else 0.0,
         "spacing_out": 0.85 * attention * max(propping, drooping),
         "focused": 0.7 * attention * (1 - 0.5 * restless),
     }
@@ -299,7 +332,7 @@ def decide(m):
     reasons = {
         "engaged": "hand raised",
         "sleepy": "yawning" if m["yawning"] else "eyes closed" if m["eyes_closed"] > m["p_sleeping"] else "head down on the desk",
-        "distracted": "using a phone" if m["phone"] >= PHONE_SHARE else f"turned away {m['turned']:.0%} of the time" if m["turned"] >= 0.5 * TURNED_SHARE else "looking around",
+        "distracted": "using a phone" if m["phone"] >= PHONE_SHARE else "talking to a friend" if chatting >= 0.5 else f"turned away {m['turned']:.0%} of the time" if m["turned"] >= 0.5 * TURNED_SHARE else "looking around",
         "anxious": " + ".join(n for n, v in (("restless", restless), ("glancing around", glancing),
                                              ("touching face", touching)) if v >= 0.4),
         "spacing_out": "face resting on a hand" if propping >= drooping else "eyes drooping",

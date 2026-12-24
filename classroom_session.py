@@ -40,6 +40,10 @@ Pipeline per frame:
     the audio and display URLs are derived automatically from
     CAMERA_SOURCE, since all three now live on one combined Pi-side server.
 
+The pipeline runs on its own thread (live_view.py), so the picture stays smooth
+while it works. Boxes and labels are steadied on screen only; the report uses
+every answer as it comes.
+
 Each recognized student's scores are accumulated independently and flushed
 to the backend periodically as studentEngagements[], same report shape
 droid.py already produces (just with N students instead of 1, a new
@@ -73,8 +77,9 @@ from tracker import IoUTracker
 from body_cues import classify_body
 from audio_cues import NoiseMonitor
 from fusion import class_engagement_summary
-from student_reader import StudentReader
-from student_states import PostureModel, RoomDirection, StudentWindow, STATE_SCORE
+from student_reader import PhoneTurns, StudentReader
+from student_states import PostureModel, RoomDirection, StudentWindow, beside_someone, STATE_SCORE
+from live_view import KEEP_SECONDS, Camera, Label, Shown, Worker
 from led_controller import LEDClient
 import research_upload
 
@@ -324,7 +329,7 @@ def main():
     reader = StudentReader()
     posture_model = PostureModel()
     room = RoomDirection()
-    phones_at = 0.0
+    phone_turns = PhoneTurns()
     windows = {}   # track id -> (StudentWindow, when last seen)
     noise_monitor = NoiseMonitor(f"{pi_base}/audio.pcm" if pi_base else None)
     noise_monitor.start()
@@ -404,118 +409,147 @@ def main():
 
     last_led_update = 0.0
 
+    def process(_, frame):
+        """Everything for one frame except drawing it. Runs on the worker's thread."""
+        nonlocal windows, last_led_update, last_flush
+        h, w = frame.shape[:2]
+        elapsed = int(time.time() - start_ts)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        record_research("start_frame", frame.shape)
+        students = [st for st in reader.read(frame) if st.readable][:MAX_FACES]
+        tracks = tracker.update([st.box for st in students])
+
+        now_ts = time.time()
+        room.add(now_ts, {tr.id: st.direction for tr, st in zip(tracks, students) if st.direction is not None})
+        facing = room.value()
+        reader.check_phones(frame, phone_turns.pick(now_ts, tracks, students))
+        windows = {tid: v for tid, v in windows.items() if now_ts - v[1] < 5}
+        state_now, found = {}, {}   # for the header, for the picture
+        for track, st, beside in zip(tracks, students, beside_someone(students)):
+            lm, face_box = st.landmarks, st.face_box
+            window = windows[track.id][0] if track.id in windows else StudentWindow()
+            windows[track.id] = (window, now_ts)
+            window.add(now_ts, st, posture_model(st.features), facing, beside)
+            answer = window.state()   # None until they've been watched for a few seconds
+
+            # Quality gate for IDENTITY decisions only -- the state above
+            # works for every student regardless of angle/size.
+            face_quality_ok = (
+                face_box is not None
+                and min(face_box[2] - face_box[0], face_box[3] - face_box[1]) >= MIN_FACE_SIZE_FOR_RECOGNITION
+                and abs(st.yaw) <= MAX_YAW_FOR_RECOGNITION
+            )
+
+            if track.frames_since_recognition >= RECOGNITION_INTERVAL and face_quality_ok:
+                pts5 = five_points_from_mediapipe(lm, w, h)
+                emb = embedder.embed_from_frame(frame, pts5)
+                track.frames_since_recognition = 0
+
+                if emb is not None:
+                    match = recognizer.recognize(emb)
+                    if match:
+                        track.register_vote(match.student_id, match.name)
+                        maybe_grow_identity(identity_client, recognizer, track, match, emb, now_ts)
+                    elif AUTO_ENROLL_ENABLED:
+                        new_id, new_name = auto_enroll_face(identity_client, class_group, emb, frame, face_box)
+                        if new_id:
+                            recognizer.add_candidate(new_id, new_name, [emb])
+                            track.register_vote(new_id, new_name)
+
+            posture, _, shoulder_w = classify_body(st.keypoints, track.body_baseline)
+            if shoulder_w and posture == "neutral":
+                track.body_baseline = shoulder_w if track.body_baseline is None else (0.9 * track.body_baseline + 0.1 * shoulder_w)
+            face = None
+            if lm is not None:
+                pose, expr, _ = classify(st.pitch, st.yaw, st.ear, st.mar)
+                face = (pose, expr, st.ear, st.mar)
+
+            state = score = None
+            if answer:
+                state = answer[0]
+                score = STATE_SCORE[state]
+                state_now[state] = state_now.get(state, 0) + 1
+
+            if track.student_id:
+                if answer:
+                    agg = aggregators.get(track.student_id)
+                    if agg is None:
+                        agg = StudentAggregator(track.student_id, track.student_name)
+                        aggregators[track.student_id] = agg
+                    agg.record(elapsed, score, state, posture, face)
+
+                person = record_research("person_id", track.student_id,
+                                         recognizer.kind_of(track.student_id) == "pending")
+                if lm is not None:
+                    record_research("add_face", person, rgb, face_box, st.pitch, st.yaw)
+                record_research("add_body", person, st.keypoints, st.box, posture)
+
+            found[track.id] = (st, track.student_name or "Unknown", state)
+
+        class_avg_now = (sum(a.avg_score() for a in aggregators.values()) / len(aggregators)) if aggregators else 0.0
+        if aggregators and time.time() - last_led_update >= LED_UPDATE_INTERVAL:
+            # Nothing to show until at least one student's recognized --
+            # leave the display on whatever it last showed rather than
+            # flipping back to "idle" mid-session over a momentary gap.
+            led_client.set_level(score_to_level(class_avg_now))
+            last_led_update = time.time()
+        header = f"Students seen: {len(aggregators)}   class avg: {int(class_avg_now*100)}%   noise: {noise_monitor.current_level()}"
+        if state_now:
+            header += "   |   " + "  ".join(f"{k.replace('_', ' ')}: {v}" for k, v in sorted(state_now.items()))
+        if time.time() - last_flush >= POST_INTERVAL:
+            flush()
+            last_flush = time.time()
+        return header, found
+
+    camera = Camera(str(CAMERA_SOURCE), cap, mirror=True)
+    worker = Worker(camera, process)
+    people, header = {}, "Starting ..."      # track id -> Shown
+    last_result = last_frame = 0
     try:
         while True:
-            ok, frame = cap.read()
-            if not ok:
+            if worker.error:
+                raise worker.error
+            if camera.ended:
                 print("Camera read failed -- stopping.")
                 break
+            if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
+                break
+            number, shot = camera.at(camera.now() - worker.delay)
+            if shot is None or number == last_frame:
+                time.sleep(0.003)
+                continue
+            last_frame, (t, frame) = number, shot
+            count, result = worker.newest()
+            if count != last_result:
+                last_result = count
+                when, (header, found) = result
+                for tid, (st, name, state) in found.items():
+                    person = people.setdefault(tid, Shown())
+                    person.found(when, st, None)
+                    person.name = name
+                    person.labels.setdefault("state", Label()).update(when, state, "")
+            people = {tid: p for tid, p in people.items() if t - p.seen <= KEEP_SECONDS}
 
-            frame = cv2.flip(frame, 1)
-            h, w = frame.shape[:2]
-            elapsed = int(time.time() - start_ts)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            record_research("start_frame", frame.shape)
-            students = [st for st in reader.read(frame) if st.readable][:MAX_FACES]
-            tracks = tracker.update([st.box for st in students])
-
-            now_ts = time.time()
-            room.add(now_ts, {tr.id: st.direction for tr, st in zip(tracks, students) if st.direction is not None})
-            facing = room.value()
-            if now_ts - phones_at >= 1.0:
-                reader.check_phones(frame, students)
-                phones_at = now_ts
-            windows = {tid: v for tid, v in windows.items() if now_ts - v[1] < 5}
-            state_now = {}   # for the header
-            for track, st in zip(tracks, students):
-                lm, face_box = st.landmarks, st.face_box
-                window = windows[track.id][0] if track.id in windows else StudentWindow()
-                windows[track.id] = (window, now_ts)
-                window.add(now_ts, st, posture_model(st.features), facing)
-                answer = window.state()   # None until they've been watched for a few seconds
-
-                # Quality gate for IDENTITY decisions only -- the state above
-                # works for every student regardless of angle/size.
-                face_quality_ok = (
-                    face_box is not None
-                    and min(face_box[2] - face_box[0], face_box[3] - face_box[1]) >= MIN_FACE_SIZE_FOR_RECOGNITION
-                    and abs(st.yaw) <= MAX_YAW_FOR_RECOGNITION
-                )
-
-                if track.frames_since_recognition >= RECOGNITION_INTERVAL and face_quality_ok:
-                    pts5 = five_points_from_mediapipe(lm, w, h)
-                    emb = embedder.embed_from_frame(frame, pts5)
-                    track.frames_since_recognition = 0
-
-                    if emb is not None:
-                        match = recognizer.recognize(emb)
-                        if match:
-                            track.register_vote(match.student_id, match.name)
-                            maybe_grow_identity(identity_client, recognizer, track, match, emb, now_ts)
-                        elif AUTO_ENROLL_ENABLED:
-                            new_id, new_name = auto_enroll_face(identity_client, class_group, emb, frame, face_box)
-                            if new_id:
-                                recognizer.add_candidate(new_id, new_name, [emb])
-                                track.register_vote(new_id, new_name)
-
-                posture, _, shoulder_w = classify_body(st.keypoints, track.body_baseline)
-                if shoulder_w and posture == "neutral":
-                    track.body_baseline = shoulder_w if track.body_baseline is None else (0.9 * track.body_baseline + 0.1 * shoulder_w)
-                face = None
-                if lm is not None:
-                    pose, expr, _ = classify(st.pitch, st.yaw, st.ear, st.mar)
-                    face = (pose, expr, st.ear, st.mar)
-
-                col, label = _COL_WHITE, track.student_name or "Unknown"
-                if answer:
-                    state, confidence, _, _ = answer
-                    score = STATE_SCORE[state]
-                    state_now[state] = state_now.get(state, 0) + 1
-                    col = _LEVEL_COLOUR.get(score_to_level(score), _COL_WHITE)
-                    label += f"  {state.replace('_', ' ')} {int(confidence * 100)}%"
-
-                if track.student_id:
-                    if answer:
-                        agg = aggregators.get(track.student_id)
-                        if agg is None:
-                            agg = StudentAggregator(track.student_id, track.student_name)
-                            aggregators[track.student_id] = agg
-                        agg.record(elapsed, score, state, posture, face)
-
-                    person = record_research("person_id", track.student_id,
-                                             recognizer.kind_of(track.student_id) == "pending")
-                    if lm is not None:
-                        record_research("add_face", person, rgb, face_box, st.pitch, st.yaw)
-                    record_research("add_body", person, st.keypoints, st.box, posture)
-
-                x0, y0, x1, y1 = track.bbox
+            frame = frame.copy()      # the worker may still be reading the original
+            for person in people.values():
+                box = person.box(t)
+                if box is None:
+                    continue
+                state, col, label = person.labels["state"].state, _COL_WHITE, person.name
+                if state:
+                    col = _LEVEL_COLOUR.get(score_to_level(STATE_SCORE[state]), _COL_WHITE)
+                    label += f"  {state.replace('_', ' ')}"
+                x0, y0, x1, y1 = (int(v) for v in box)
                 cv2.rectangle(frame, (x0, y0), (x1, y1), col, 2)
                 cv2.rectangle(frame, (x0, y0 - 20), (x0 + 9 * len(label), y0), _COL_DARK, -1)
                 cv2.putText(frame, label, (x0 + 2, y0 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1)
-
-            class_avg_now = (sum(a.avg_score() for a in aggregators.values()) / len(aggregators)) if aggregators else 0.0
-            if aggregators and time.time() - last_led_update >= LED_UPDATE_INTERVAL:
-                # Nothing to show until at least one student's recognized --
-                # leave the display on whatever it last showed rather than
-                # flipping back to "idle" mid-session over a momentary gap.
-                led_client.set_level(score_to_level(class_avg_now))
-                last_led_update = time.time()
-            header = f"Students seen: {len(aggregators)}   class avg: {int(class_avg_now*100)}%   noise: {noise_monitor.current_level()}"
-            if state_now:
-                header += "   |   " + "  ".join(f"{k.replace('_', ' ')}: {v}" for k, v in sorted(state_now.items()))
-            cv2.rectangle(frame, (0, 0), (w, 28), _COL_DARK, -1)
+            cv2.rectangle(frame, (0, 0), (frame.shape[1], 28), _COL_DARK, -1)
             cv2.putText(frame, header, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, _COL_WHITE, 1)
-
             cv2.imshow("EngageBot Classroom Session  [Q = stop]", frame)
-            if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q")):
-                break
-
-            if time.time() - last_flush >= POST_INTERVAL:
-                flush()
-                last_flush = time.time()
     finally:
+        worker.close()      # first, so nothing is still being recorded when the report is finished
+        camera.close()
         reader.close()
-        cap.release()
         cv2.destroyAllWindows()
         noise_monitor.stop()
         led_client.set_idle()
