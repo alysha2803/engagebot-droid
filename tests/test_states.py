@@ -6,8 +6,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from droid import _HEAD_3D, _HEAD_LAND_IDS, _head_pose
-from student_reader import Point, Student
-from student_states import RoomDirection, StudentWindow
+from student_reader import PhoneTurns, Point, Student
+from live_view import HOLD_SECONDS, Label
+from student_states import RoomDirection, StudentWindow, beside_someone
 
 POSTURES = ["looking_forward", "raising_hand", "reading", "sleeping", "turned_around"]
 
@@ -128,3 +129,49 @@ def test_head_angle_is_the_same_anywhere_in_the_picture():
         angles.append(_head_pose(lm, w, h))
     assert np.allclose(angles, angles[0], atol=0.01)
     assert abs(abs(angles[0][1]) - 30) < 1 and abs(angles[0][0]) < 1
+
+
+def chat(mouth, beside, **kw):
+    w = StudentWindow()
+    for i in range(41):
+        t = i / 5
+        w.add(t, student(nose=sway(t), mar=mouth(t), **kw), {p: 0.92 if p == "looking_forward" else 0.02 for p in POSTURES}, 0.0, beside)
+    return w.state()
+
+
+def test_chatting_with_a_neighbour_is_distracted():
+    talking = lambda t: 0.12 + 0.12 * np.sin(9 * t)
+    assert chat(talking, True)[0] == "distracted" and chat(talking, True)[2] == "talking to a friend"
+    assert chat(talking, False)[0] == "focused"               # nobody beside them: could be answering the teacher
+    assert chat(lambda t: 0.02, True)[0] == "focused"         # quiet beside a friend
+    assert chat(lambda t: 0.3, True)[0] == "focused"          # mouth just hanging open
+    assert chat(lambda t: 0.8 if 3 < t < 6 else 0.02, True)[0] == "sleepy"      # a yawn
+
+
+def test_beside_someone():
+    a, b, c = student(), student(), student()
+    b.box, c.box = (310, 60, 510, 360), (900, 60, 1100, 360)
+    assert beside_someone([a, b, c]) == [True, True, False]
+
+
+def test_phone_checks_take_turns():
+    class Track:
+        def __init__(self, i):
+            self.id = i
+    tracks, turns, seen = [Track(i) for i in range(12)], PhoneTurns(), []
+    for i in range(50):      # 5 seconds, 10 frames a second
+        picked = turns.pick(i / 10, tracks, list(range(12)))
+        assert len(picked) <= 3
+        seen += picked
+    assert all(4 <= seen.count(s) <= 5 for s in range(12))
+
+
+def test_label_ignores_blips():
+    label = Label()
+    label.update(0.0, "focused", "")
+    label.update(1.0, "engaged", "")
+    label.update(1.2, "focused", "")
+    label.update(3.0, "engaged", "")
+    assert label.state == "focused"
+    label.update(3.0 + HOLD_SECONDS, "engaged", "")
+    assert label.state == "engaged"

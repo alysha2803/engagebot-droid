@@ -37,6 +37,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.path.join(HERE, "clip_results")
 VIDEO_TYPES = (".mp4", ".mkv", ".avi", ".mov", ".webm")
+MOMENT_SECONDS = 8.0      # longest moment to label. Changing it renumbers the moments, so old labels would no longer match
 SAMPLE_FPS = 5
 MIN_PERSON_HEIGHT = 0.15     # of the picture; smaller people are background
 PERSON_CHANGED = 0.42        # colour change within a second (0-1) that means it's someone else
@@ -94,7 +95,7 @@ def process(job):
         cv2.setNumThreads(1)
         from run_on_video import CutDetector
         from student_reader import StudentReader
-        from student_states import MIN_SECONDS, WINDOW_SECONDS, PostureModel, RoomDirection, StudentWindow
+        from student_states import MIN_SECONDS, PostureModel, RoomDirection, StudentWindow, beside_someone
         from tracker import IoUTracker
 
         cap = cv2.VideoCapture(path)
@@ -139,7 +140,7 @@ def process(job):
                 reader.check_phones(frame, students)
                 phones_at = t
             clean, drawn = frame.copy(), []
-            for s, track in zip(students, tracks):
+            for s, track, beside in zip(students, tracks, beside_someone(students)):
                 look = looks.setdefault(track.id, deque())
                 look.append((t, _colours(clean, s.box)))
                 while t - look[0][0] > 1.0:
@@ -150,13 +151,13 @@ def process(job):
                     if track.id in open_moments:
                         close(track.id)
                 m = open_moments.get(track.id)
-                if m and t - m.start > WINDOW_SECONDS:
+                if m and t - m.start > MOMENT_SECONDS:
                     close(track.id)
                     m = None
                 if m is None:
                     m = open_moments[track.id] = _Moment(track.id, t)
                 window = windows.setdefault(track.id, StudentWindow())
-                window.add(t, s, posture(s.features), facing)
+                window.add(t, s, posture(s.features), facing, beside)
                 m.end, m.answer, m.measures = t, window.state(), window.measure()
                 m.face_seen += s.landmarks is not None
                 m.shapes.append((s.box[3] - s.box[1]) / max(1, s.box[2] - s.box[0]))
