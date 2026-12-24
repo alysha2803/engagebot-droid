@@ -46,6 +46,10 @@ STATE_SCORE = {"engaged": 1.0, "focused": 0.85, "anxious": 0.50, "spacing_out": 
 WINDOW_SECONDS   = 8.0    # how far back to look
 MIN_SECONDS      = 2.5    # say nothing until a student has been watched this long
 HAND_UP_SHARE    = 0.25   # hand up for this share of the window -> engaged
+# A wrist this near the middle of the head (shoulder widths) is a hand on the head, not a raised hand:
+ON_HEAD          = 0.65   # nearer than this,
+BESIDE_HEAD      = 0.55   # less than this to the side,
+ABOVE_HEAD       = 0.45   # and less than this above
 TURNED_YAW       = 35     # degrees; further than this counts as turned away
 TURNED_SHARE     = 0.45   # turned away for this share -> distracted
 GLANCE_YAW       = 20     # degrees the head must swing to count as a glance
@@ -149,8 +153,10 @@ class StudentWindow:
         for i in (NOSE, L_WRIST, R_WRIST):
             if kps[i, 2] >= MIN_KP_CONF:
                 points[i] = (kps[i, :2] - centre) / width     # against their own body, so camera movement doesn't count
-        if not any(i in points and points[i][1] <= 0 for i in (L_WRIST, R_WRIST)):
-            # A raised hand needs a visible wrist at shoulder height or above.
+        head = kps[:5][kps[:5, 2] >= MIN_KP_CONF]
+        head = (head[:, :2].mean(0) - centre) / width if len(head) else None
+        if not any(i in points and points[i][1] <= 0 and not self._on_head(points[i], head) for i in (L_WRIST, R_WRIST)):
+            # A raised hand needs a visible wrist at shoulder height or above, and clear of the head.
             left = 1.0 - posture["raising_hand"]
             posture = {k: 0.0 if k == "raising_hand" else v / max(left, 1e-6) for k, v in posture.items()}
         nose = points.get(NOSE)
@@ -163,6 +169,14 @@ class StudentWindow:
             self._eyes.append((student.ear, student.pitch))
         while self._seen and t - self._seen[0][0] > self._seconds:
             self._seen.popleft()
+
+    @staticmethod
+    def _on_head(wrist, head):
+        """True when the hand is holding, scratching or propping the head, not raised."""
+        if head is None:
+            return False
+        side, below = wrist - head
+        return np.hypot(side, below) < ON_HEAD and abs(side) < BESIDE_HEAD and -below < ABOVE_HEAD
 
     def _normal_eyes(self):
         """(eye opening, head tilt) when this student's eyes are open, or None if not known yet."""

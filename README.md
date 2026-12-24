@@ -32,8 +32,18 @@ Quick code checks: `python -m pytest tests/test_states.py`
 
 ## Training data
 
-"classroom behavior detection" v2 by asad-shafqat on Roboflow, CC BY 4.0 (credit it in the report).
-It has only 5 people, so the model is tested by leaving out one person at a time.
-On people it never saw: 90.1% for the model alone (macro F1 0.897), 89.2% (0.888) with the face checks in
-`student_states.py`. The checks are there because the model alone called many front-facing students in the
-films "turned around".
+Two Roboflow datasets, both CC BY 4.0 (credit both in the report):
+
+- "classroom behavior detection" v2 by asad-shafqat: 5 people, close up
+- "Student Behaviour Detection" v6 by Mywork: crowded classrooms, read by `classroom_photos.py`
+
+`train_posture.py` says how to run it. It takes several minutes. The model is only ever scored on people or rooms it never saw:
+
+| Posture model | First dataset (macro F1) | Crowded classrooms (macro F1) |
+|---|---|---|
+| Before, first dataset only | 0.897 | 0.24 |
+| Now, both datasets | 0.901 | 0.49 |
+
+It mistakes writing for sleeping much less often, but in crowded classrooms it also misses more students who really are asleep.
+The face checks in `student_states.py` are there because the model alone called many front-facing students in the
+films "turned around". A hand on the head doesn't count as a raised hand (`ON_HEAD` and the two limits below it).

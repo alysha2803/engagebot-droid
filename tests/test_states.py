@@ -58,6 +58,15 @@ def test_a_measured_face_overrules_the_posture_guess():
     assert watch(lambda t: student(nose=(200, 165), ear=0.12), "sleeping")[0] == "sleepy"      # head low and eyes shut
 
 
+def test_a_hand_on_the_head_is_not_a_raised_hand():
+    raised = [(130, 90), (120, -20), (165, 20)]                # beside the face, straight up, up and over the head
+    on_head = [(172, 105), (175, 75), (195, 60)]               # holding the side, scratching, on top
+    for wrist in raised:
+        assert watch(lambda t: student(wrist=wrist), "raising_hand")[0] == "engaged", wrist
+    for wrist in on_head:
+        assert watch(lambda t: student(wrist=wrist, nose=sway(t)), "raising_hand")[0] != "engaged", wrist
+
+
 def test_phone_in_hand_is_distracted():
     def reading(t, phone):
         s = student(pitch=30, nose=sway(t))

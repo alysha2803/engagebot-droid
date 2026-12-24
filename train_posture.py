@@ -1,17 +1,21 @@
 """
-Trains the posture model (models/posture_model.json) on the Roboflow dataset
-"classroom behavior detection" v2 by asad-shafqat, CC BY 4.0:
-https://universe.roboflow.com/asad-shafqat/classroom-behavior-detection/dataset/2
+Trains the posture model (models/posture_model.json) on two Roboflow datasets, both CC BY 4.0:
+  "classroom behavior detection" v2 by asad-shafqat: 5 people, close up
+  https://universe.roboflow.com/asad-shafqat/classroom-behavior-detection/dataset/2
+  "Student Behaviour Detection" v6 by Mywork: crowded classrooms (see classroom_photos.py)
 
-    python train_posture.py "path/to/classroom behavior detection.v2i.yolov8"
+    python train_posture.py "path/to/classroom behavior detection.v2i.yolov8" --photos "path/to/Student Behaviour Detection.v6i.yolov8.zip"
+
+The second one stays zipped. Its file names are too long for Windows to unzip.
 
 The model never sees the pictures, only body and face measurements from
 student_reader.py, so it can't learn the clothes or the room.
 
-How it is tested: the dataset has just 5 people, and 110 of its 119 source videos
+How it is tested: the first dataset has just 5 people, and 110 of its 119 source videos
 have frames in more than one of its train / valid / test folders, so its own
 split would score the model on near copies of what it trained on. Instead, each
-person is held out in turn and scored by a model that never saw them.
+person is held out in turn and scored by a model that never saw them. In the
+classroom photos, whole rooms (or whole videos) are held out the same way.
 """
 import argparse
 import glob
@@ -96,22 +100,36 @@ def predict(model, x):
     return (np.maximum(h @ w1.T + b1, 0) @ w2.T + b2).argmax(1)
 
 
+def f1_scores(confusion):
+    return {LABELS[i]: round(float(2 * confusion[i, i] / max(1, confusion[i].sum() + confusion[:, i].sum())), 3) for i in range(5)}
+
+
 def main():
+    import classroom_photos
     ap = argparse.ArgumentParser()
     ap.add_argument("dataset", help="Folder with train/, valid/ and test/ in it")
+    ap.add_argument("--photos", required=True, help="Student Behaviour Detection v6, still zipped")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out", default=os.path.join(HERE, "models", "posture_model.json"))
     args = ap.parse_args()
     x, mirrored, y, who = load(args.dataset, args.workers)
+    px, pmirrored, behaviour, where = classroom_photos.load(args.photos, args.workers)
+    py = np.array([LABELS.index(classroom_photos.POSTURE[b]) for b in behaviour])
 
+    def train_on(people, photos):
+        """A model trained on these people from the first dataset and a fair pick of these photos."""
+        k = classroom_photos.pick(behaviour, where, photos)
+        return fit(np.r_[x[people], mirrored[people], px[k], pmirrored[k]], np.r_[y[people], y[people], py[k], py[k]])
+
+    everyone, every_photo = np.ones(len(y), bool), np.ones(len(py), bool)
     confusion, per_person = np.zeros((5, 5), int), {}
     for person in "PTGB":       # W only ever reads, so W can't be a fair test on their own
         train = who != person
-        model = fit(np.r_[x[train], mirrored[train]], np.r_[y[train], y[train]])
+        model = train_on(train, every_photo)
         guess = predict(model, x[~train])
         per_person[person] = round(float((guess == y[~train]).mean()), 3)
         np.add.at(confusion, (y[~train], guess), 1)
-    f1 = {LABELS[i]: round(float(2 * confusion[i, i] / (confusion[i].sum() + confusion[:, i].sum())), 3) for i in range(5)}
+    f1 = f1_scores(confusion)
     accuracy, macro = round(float(np.trace(confusion) / confusion.sum()), 3), round(float(np.mean(list(f1.values()))), 3)
 
     print(f"\nOn people the model never saw: accuracy {accuracy:.1%}, macro F1 {macro:.3f}")
@@ -120,10 +138,24 @@ def main():
     for i, name in enumerate(LABELS):
         print(f"  {name:<18}" + "".join(f"{v:>10}" for v in confusion[i]) + f"{f1[name]:>8}")
 
-    model = fit(np.r_[x, mirrored], np.r_[y, y])       # the one that's kept learns from everyone
-    model["about"] = {"dataset": "roboflow asad-shafqat/classroom-behavior-detection v2 (CC BY 4.0)", "images": len(x),
+    videos = sorted({w for w in where if not w.startswith("room")})
+    order = np.random.default_rng(0).permutation(len(videos))
+    folds = [[w] for w in sorted({w for w in where if w.startswith("room")})] + [[videos[i] for i in order[k::5]] for k in range(5)]
+    rooms = np.zeros((5, 5), int)
+    for fold in folds:
+        test = np.isin(where, fold)
+        np.add.at(rooms, (py[test], predict(train_on(everyone, ~test), px[test])), 1)
+    room_f1 = f1_scores(rooms)
+    room_macro = round(float(np.mean(list(room_f1.values()))), 3)
+    print(f"\nIn classrooms the model never saw: accuracy {np.trace(rooms) / rooms.sum():.1%}, macro F1 {room_macro:.3f}")
+    print("  F1:", room_f1)
+
+    model = train_on(everyone, every_photo)       # the one that's kept learns from everyone
+    model["about"] = {"dataset": "roboflow asad-shafqat/classroom-behavior-detection v2 and Mywork Student Behaviour Detection v6 (both CC BY 4.0)",
+                      "images": len(x), "classroom_students": len(px),
                       "test": "leave one person out", "accuracy": accuracy, "macro_f1": macro, "f1": f1,
-                      "per_person": per_person, "confusion": confusion.tolist()}
+                      "per_person": per_person, "confusion": confusion.tolist(),
+                      "unseen_classrooms": {"macro_f1": room_macro, "f1": room_f1, "confusion": rooms.tolist()}}
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(model, f)
     print(f"\nSaved {args.out}")
