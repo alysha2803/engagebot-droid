@@ -21,7 +21,7 @@ import onnxruntime as ort
 _MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "w600k_mbf.onnx")
 
 # Standard ArcFace 112x112 alignment template (5 points: left eye, right eye,
-# nose, mouth-left, mouth-right -- subject's own left/right). Published and
+# nose, mouth-left, mouth-right -- left/right as seen in the picture). Published and
 # reused identically across the ArcFace/InsightFace ecosystem.
 _ARCFACE_TEMPLATE = np.array([
     [38.2946, 51.6963],
@@ -48,7 +48,8 @@ class FaceEmbedder:
     def align(self, frame_bgr, five_points):
         """Warps the face in `frame_bgr` to the canonical 112x112 ArcFace pose
         using a similarity transform estimated from `five_points`
-        (list of 5 (x, y) tuples: left eye, right eye, nose, mouth-L, mouth-R)."""
+        (list of 5 (x, y) tuples: left eye, right eye, nose, mouth-L, mouth-R,
+        left/right as seen in the picture)."""
         src = np.array(five_points, dtype=np.float32)
         matrix, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_TEMPLATE, method=cv2.LMEDS)
         if matrix is None:
@@ -90,4 +91,6 @@ def five_points_from_mediapipe(lm, w, h):
     nose      = (lm[4].x * w, lm[4].y * h)
     mouth_l   = (lm[_MOUTH_LEFT].x * w, lm[_MOUTH_LEFT].y * h)
     mouth_r   = (lm[_MOUTH_RIGHT].x * w, lm[_MOUTH_RIGHT].y * h)
-    return [left_eye, right_eye, nose, mouth_l, mouth_r]
+    # The template lists points as they appear in the picture, left to right.
+    # droid.py's _LEFT_EYE is the person's own left eye, which appears on the right.
+    return [right_eye, left_eye, nose, mouth_l, mouth_r]

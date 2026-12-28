@@ -17,8 +17,9 @@ Pipeline per frame:
            track.register_vote() accumulates a running majority across the
            track's lifetime, so one bad-angle misread doesn't flip or erase
            an identity several confident frames already agreed on. A
-           quality-passing face that matches NO ONE becomes a brand new
-           auto-enrolled identity (no pre-supplied photo needed); a
+           quality-passing face that matches NO ONE in several looks in a row
+           becomes a brand new auto-enrolled identity (no pre-supplied photo
+           needed), see FaceRecognizer.identify(); a
            quality-passing face that matches someone with very high
            confidence occasionally grows that identity's reference set
            (continual enrollment, cooldown-limited) -- see
@@ -72,7 +73,7 @@ from droid import (
     CAMERA_SOURCE as DEFAULT_CAMERA_SOURCE, EngageBotAPI, wake_backend,
 )
 from face_embedding import FaceEmbedder, five_points_from_mediapipe
-from face_recognizer import FaceRecognizer
+from face_recognizer import FaceRecognizer, middle_embedding
 from tracker import IoUTracker
 from body_cues import classify_body
 from audio_cues import NoiseMonitor
@@ -87,7 +88,7 @@ API_BASE               = os.getenv("API_BASE", "http://localhost:5000/api")
 CAMERA_SOURCE           = os.getenv("CAMERA_SOURCE", DEFAULT_CAMERA_SOURCE)
 DEFAULT_EMAIL           = os.getenv("DROID_EMAIL", "")
 DEFAULT_PASSWORD        = os.getenv("DROID_PASSWORD", "")
-MAX_FACES               = int(os.getenv("MAX_FACES", "25"))
+MAX_FACES               = int(os.getenv("MAX_FACES", "60"))
 RECOGNITION_INTERVAL    = int(os.getenv("RECOGNITION_INTERVAL_FRAMES", "10"))
 POST_INTERVAL           = 30     # seconds between live API updates
 LED_UPDATE_INTERVAL     = 5      # seconds between LED colour updates (faster than the report flush -- it's a live ambient indicator)
@@ -104,8 +105,8 @@ MIN_FACE_SIZE_FOR_RECOGNITION = int(os.getenv("MIN_FACE_SIZE_FOR_RECOGNITION", "
 MAX_YAW_FOR_RECOGNITION       = float(os.getenv("MAX_YAW_FOR_RECOGNITION", "30"))        # degrees
 
 # Open-set auto-enrollment (no pre-supplied photo needed -- see
-# enrollment_augment.py's docstring for the privacy motivation). First
-# unrecognized-but-quality-passing sighting of a face becomes a new
+# enrollment_augment.py's docstring for the privacy motivation). A face that
+# matches nobody in several quality-passing looks becomes a new
 # "Unlabeled-XXXX" identity instead of being dropped.
 AUTO_ENROLL_ENABLED    = os.getenv("AUTO_ENROLL_ENABLED", "1") != "0"
 
@@ -115,7 +116,7 @@ AUTO_ENROLL_ENABLED    = os.getenv("AUTO_ENROLL_ENABLED", "1") != "0"
 # per cooldown window per track, so a long session doesn't spam the backend
 # or let one mediocre frame after another slowly drift an identity's
 # reference set in a wrong direction.
-GROWTH_MIN_SCORE        = float(os.getenv("GROWTH_MIN_SCORE", "0.75"))
+GROWTH_MIN_SCORE        = float(os.getenv("GROWTH_MIN_SCORE", "0.60"))
 GROWTH_COOLDOWN_SECONDS = float(os.getenv("GROWTH_COOLDOWN_SECONDS", "60"))
 
 _COL_GREEN = (50, 205, 120)
@@ -258,8 +259,8 @@ def _make_thumbnail(frame, bbox, size=96):
 
 
 def auto_enroll_face(identity_client, class_group, embedding, frame, bbox):
-    """Creates a brand new 'Unlabeled-XXXX' identity from one quality-passing
-    sighting -- no pre-supplied photo required. Returns (id, name) or
+    """Creates a brand new 'Unlabeled-XXXX' identity from a few quality-passing
+    looks at one face -- no pre-supplied photo required. Returns (id, name) or
     (None, None) if the backend call fails (session keeps running either way;
     that face just stays unrecognized until a later, hopefully-successful attempt)."""
     try:
@@ -446,14 +447,19 @@ def main():
                 track.frames_since_recognition = 0
 
                 if emb is not None:
-                    match = recognizer.recognize(emb)
-                    if match:
+                    others = {t.student_id for t in tracks if t is not track and t.student_id}
+                    answer_id, who = recognizer.identify(track, emb, others)
+                    if answer_id == "known":
+                        match = who
                         track.register_vote(match.student_id, match.name)
                         maybe_grow_identity(identity_client, recognizer, track, match, emb, now_ts)
-                    elif AUTO_ENROLL_ENABLED:
-                        new_id, new_name = auto_enroll_face(identity_client, class_group, emb, frame, face_box)
+                    elif answer_id == "new":
+                        track.forget_identity()     # if it had one, that was somebody else
+                        new_id = None
+                        if AUTO_ENROLL_ENABLED:
+                            new_id, new_name = auto_enroll_face(identity_client, class_group, middle_embedding(who), frame, face_box)
                         if new_id:
-                            recognizer.add_candidate(new_id, new_name, [emb])
+                            recognizer.add_candidate(new_id, new_name, who)
                             track.register_vote(new_id, new_name)
 
             posture, _, shoulder_w = classify_body(st.keypoints, track.body_baseline)
