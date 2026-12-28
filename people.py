@@ -20,13 +20,15 @@ from datetime import datetime
 
 import numpy as np
 
-# Measured on the first real lesson (28 Dec 2026), with the eye order fixed: different
-# people score about 0.15 against each other, and 95% of them stay under 0.36.
-SAME_PERSON  = float(os.getenv("SAME_PERSON_SCORE", "0.40"))
+from face_recognizer import LOOKALIKE_LOOKS, MIN_MARGIN, MIN_SCORE, NEW_PERSON_LOOKS, NEW_PERSON_SCORE
+
+# The limits were measured on 113 people, see face_recognizer.py. In the first real lesson
+# (28 Dec 2026) different people scored about 0.15, and 95% of them stayed under 0.36.
+SAME_PERSON  = float(os.getenv("SAME_PERSON_SCORE", str(MIN_SCORE)))
 MERGE_SCORE  = float(os.getenv("MERGE_SCORE", "0.50"))
-CLEARLY_NEW  = 0.30      # below this, NEW_VIEWS are enough. Up to SAME_PERSON it takes UNSURE_VIEWS
-NEW_VIEWS, NEW_SECONDS, UNSURE_VIEWS = 3, 1.5, 8
-MIN_MARGIN   = 0.05      # between two named students closer than this, don't guess
+CLEARLY_NEW  = NEW_PERSON_SCORE      # below this, NEW_VIEWS are enough. Up to SAME_PERSON it takes UNSURE_VIEWS
+NEW_VIEWS, NEW_SECONDS, UNSURE_VIEWS = NEW_PERSON_LOOKS, 1.5, LOOKALIKE_LOOKS
+# MIN_MARGIN: between two named students closer than this, don't guess
 NOT_THEM     = 0.20      # a track whose face scores this low against its own person changed person
 LOOK_EVERY, CHECK_EVERY = 0.6, 4.0      # seconds between looks: before and after someone is known
 MAX_VIEWS    = 10

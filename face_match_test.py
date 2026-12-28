@@ -4,16 +4,8 @@ Phase 2 validation: does the ArcFace embedding actually recognize faces?
 Usage:
     python face_match_test.py path/to/photo1.jpg path/to/photo2.jpg
 
-NOTE on thresholds: the w600k_mbf model sits on a higher absolute cosine-
-similarity scale than generic ArcFace lore suggests -- validated on real
-photos: same person ~0.76, different people ~0.49-0.52. There IS a real
-separation margin (~0.25), but no single global constant (like "0.5 = same")
-cleanly splits same/different. For actual classroom matching, use RELATIVE
-best-match instead: compare a detected face against all enrolled students in
-the class and pick the highest-scoring one, with a minimum margin over the
-second-best as the "unrecognized" fallback -- not a fixed threshold. The
-numbers below are just rough eyeballing for this standalone CLI tool, not
-what the real matching logic should use.
+The same person usually scores about 0.87 and different people about 0.10; the
+numbers were measured on 113 people, see face_recognizer.py.
 """
 import sys
 
@@ -21,6 +13,7 @@ import cv2
 import mediapipe as mp
 
 from face_embedding import FaceEmbedder, cosine_similarity, five_points_from_mediapipe
+from face_recognizer import MIN_SCORE, NEW_PERSON_SCORE
 
 
 def embed_largest_face(embedder, face_mesh, image_path):
@@ -56,12 +49,12 @@ def main():
     sim = cosine_similarity(e1, e2)
 
     print(f"\nCosine similarity: {sim:.4f}")
-    if sim > 0.65:
+    if sim >= MIN_SCORE:
         print("-> Likely the SAME person")
-    elif sim < 0.45:
+    elif sim < NEW_PERSON_SCORE:
         print("-> Likely DIFFERENT people")
     else:
-        print("-> Ambiguous (borderline) -- real matching should use relative best-match, not this constant")
+        print("-> Can't tell")
 
     face_mesh.close()
 

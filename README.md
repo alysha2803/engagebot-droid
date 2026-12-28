@@ -29,7 +29,7 @@ For the report: the rules were adjusted while looking at the eight Cinemata film
 those is optimistic. Quote the score on videos that weren't used for adjusting, such as your own
 acted recordings (`score` lists each video separately).
 
-Quick code checks: `python -m pytest tests/test_states.py`
+Quick code checks: `python -m pytest tests`
 
 ## Training data
 
