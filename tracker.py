@@ -48,6 +48,7 @@ class Track:
     votes: dict = field(default_factory=dict)
     vote_names: dict = field(default_factory=dict)
     last_growth_ts: float = 0.0   # throttles continual-enrollment growth POSTs
+    unknown_looks: list = field(default_factory=list)   # recent looks that matched nobody, see FaceRecognizer.identify()
 
     def register_vote(self, candidate_id, name):
         """Adds one vote for `candidate_id` and updates student_id/student_name
@@ -58,6 +59,12 @@ class Track:
         best_id = max(self.votes, key=self.votes.get)
         self.student_id = best_id
         self.student_name = self.vote_names[best_id]
+
+    def forget_identity(self):
+        """For when the track has slipped onto somebody else."""
+        self.votes, self.vote_names = {}, {}
+        self.student_id = self.student_name = None
+
     # Body-language cache (Phase 3) -- same caller-managed-field pattern as
     # the identity fields above. body_baseline is this track's own resting
     # shoulder width, used by body_cues.classify_body() to detect leaning.
