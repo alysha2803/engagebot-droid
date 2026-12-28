@@ -12,7 +12,9 @@ still returned, with their body keypoints and landmarks=None.
 Used by both the live session and the video tests, so what is tested is what runs.
 """
 import os
+import queue
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -31,6 +33,9 @@ PHONE_WEIGHTS = os.path.join(HERE, "yolov8n.pt")
 PHONE_CONF = 0.35
 PERSON_CONF = float(os.getenv("PERSON_CONF", "0.35"))
 FACE_CROP_SIZE = 256        # Face Mesh misses small faces, so head crops are enlarged to this
+NOT_THEIR_FACE = 0.4        # own faces sit within 0.2 face widths of the head points, a neighbour's 0.6 or more
+FACE_READERS = 4            # faces read at the same time
+PHONE_CHECKS = 3            # per picture at most: each takes about 0.08 s, too slow for a full class at once
 MIN_HEAD_PIXELS = 12        # smaller heads hold nothing worth enlarging
 
 Point = namedtuple("Point", "x y z")     # same fields as a MediaPipe landmark
@@ -145,7 +150,7 @@ class PhoneTurns:
         """The students to check in this frame: a few at a time, each about once a second."""
         self._checked = {k: v for k, v in self._checked.items() if now - v < 10}
         due = [(self._checked.get(k.id, -1e9), i) for i, k in enumerate(tracks) if now - self._checked.get(k.id, -1e9) >= 1.0]
-        turn = [i for _, i in sorted(due)[:-(-len(students) // 5)]]
+        turn = [i for _, i in sorted(due)[:min(PHONE_CHECKS, -(-len(students) // 5))]]
         self._checked.update({tracks[i].id: now for i in turn})
         return [students[i] for i in turn]
 
@@ -156,11 +161,31 @@ class StudentReader:
         self._pose = YOLO(weights)
         self._objects = None        # loaded the first time phones are looked for
         self._conf, self._size = person_conf, image_size
-        self._mesh = mp.solutions.face_mesh.FaceMesh(
-            static_image_mode=True, max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5)
+        self._meshes = queue.SimpleQueue()      # Face Mesh can't be shared between threads, so each takes one
+        for _ in range(FACE_READERS):
+            self._meshes.put(mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=True, max_num_faces=1, refine_landmarks=True, min_detection_confidence=0.5))
+        self._pool = ThreadPoolExecutor(FACE_READERS)
 
     def close(self):
-        self._mesh.close()
+        self._pool.shutdown()
+        while not self._meshes.empty():
+            self._meshes.get().close()
+
+    def _find_face(self, crop):
+        mesh = self._meshes.get()
+        try:
+            return mesh.process(crop).multi_face_landmarks
+        finally:
+            self._meshes.put(mesh)
+
+    def warm_up(self, frame):
+        """The first picture takes several seconds, so do that before a lesson starts."""
+        from ultralytics import YOLO
+        self._objects = self._objects or YOLO(PHONE_WEIGHTS)
+        for _ in range(2):
+            self.read(frame)
+            self._objects(np.zeros((416, 416, 3), np.uint8), verbose=False, imgsz=416)
 
     def read(self, frame):
         """All students in a BGR frame."""
@@ -169,13 +194,13 @@ class StudentReader:
         if found.keypoints is None or not len(found.boxes):
             return []
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        students = []
-        for kps, box in zip(found.keypoints.data.cpu().numpy(), found.boxes.xyxy.cpu().numpy()):
-            s = Student(tuple(int(v) for v in box), kps)
-            self._read_face(s, rgb, w, h)
+        students = [Student(tuple(int(v) for v in box), kps)
+                    for kps, box in zip(found.keypoints.data.cpu().numpy(), found.boxes.xyxy.cpu().numpy())]
+        list(self._pool.map(lambda s: self._read_face(s, rgb, w, h), students))
+        for s in students:
+            kps = s.keypoints
             s.direction = s.yaw if s.yaw is not None else direction_from_keypoints(kps)
             s.features = make_features(kps, s.box, s.pitch, s.yaw, s.ear, s.mar)
-            students.append(s)
         return students
 
     def check_phones(self, frame, students):
@@ -188,6 +213,9 @@ class StudentReader:
             part = frame[y0:y1, x0:x1]
             if not part.size:
                 continue
+            # Always the same square shape: with a new shape each time the model spends 0.4 s preparing itself
+            side = max(part.shape[:2])
+            part = cv2.copyMakeBorder(part, 0, side - part.shape[0], 0, side - part.shape[1], cv2.BORDER_CONSTANT, value=(114, 114, 114))
             boxes = self._objects(part, verbose=False, conf=PHONE_CONF, classes=[67], imgsz=416)[0].boxes    # 67 = cell phone
             hands = [s.keypoints[i, :2] for i in (L_WRIST, R_WRIST) if s.keypoints[i, 2] >= MIN_KP_CONF]
             reach = 0.6 * body_frame(s.keypoints, s.box)[1]
@@ -203,12 +231,17 @@ class StudentReader:
         scale = FACE_CROP_SIZE / min(crop.shape[:2])
         if scale > 1:
             crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        faces = self._mesh.process(np.ascontiguousarray(crop)).multi_face_landmarks
+        faces = self._find_face(np.ascontiguousarray(crop))
         if not faces:
             return
         cw, ch = x1 - x0, y1 - y0
         lm = [Point((x0 + p.x * cw) / w, (y0 + p.y * ch) / h, p.z * cw / w) for p in faces[0].landmark]
         xs, ys = [p.x * w for p in lm], [p.y * h for p in lm]
+        # In a full room the crop can hold a neighbour's face too: make sure it's this student's
+        head = s.keypoints[:5][s.keypoints[:5, 2] >= MIN_KP_CONF][:, :2].mean(0)
+        middle = np.array([(min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2])
+        if np.hypot(*(middle - head)) > NOT_THEIR_FACE * (max(xs) - min(xs)):
+            return
         px, py = 0.15 * (max(xs) - min(xs)), 0.15 * (max(ys) - min(ys))
         s.landmarks = lm
         s.face_box = (int(min(xs) - px), int(min(ys) - py), int(max(xs) + px), int(max(ys) + py))

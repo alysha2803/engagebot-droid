@@ -25,11 +25,14 @@ MAX_DELAY = 0.45         # seconds the picture may run behind
 
 
 class Camera:
-    """Newest frame from a webcam, stream or video file. Files play at normal speed."""
+    """Newest frame from a webcam, stream or video file. Files play at normal speed.
 
-    def __init__(self, source, capture, mirror):
+    With `reopen` (a function returning a new capture) a lost stream is opened again
+    and again until it's back or the session is stopped. `lost` is True meanwhile."""
+
+    def __init__(self, source, capture, mirror, reopen=None):
         self.live = source.isdigit() or source.startswith("http")
-        self._cap, self._mirror = capture, mirror
+        self._cap, self._mirror, self._reopen, self.lost = capture, mirror, reopen, False
         self._lock, self._frames, self._number, self.ended = threading.Lock(), deque(), 0, False
         self._began = time.time()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -41,6 +44,10 @@ class Camera:
             ok, frame = self._cap.read()
             if not ok:
                 misses += 1
+                if self._reopen and misses >= 3:
+                    self._reconnect()
+                    misses = 0
+                    continue
                 if self.live and misses < 60:
                     time.sleep(0.05)
                     continue
@@ -58,6 +65,19 @@ class Camera:
                 time.sleep(max(0.0, due - time.time()))
         self.ended = True
 
+    def _reconnect(self):
+        self.lost = True
+        print("  [CAMERA] Lost the picture. Trying to connect again ...")
+        self._cap.release()
+        while not self.ended:
+            cap = self._reopen()
+            if cap.isOpened():
+                self._cap, self.lost = cap, False
+                print("  [CAMERA] Connected again.")
+                return
+            cap.release()
+            time.sleep(1)
+
     def now(self):
         return time.time() - self._began
 
@@ -73,7 +93,7 @@ class Camera:
 
     def close(self):
         self.ended = True
-        self._thread.join(timeout=3)
+        self._thread.join(timeout=8)
         if not self._thread.is_alive():      # releasing it in the middle of a read can crash
             self._cap.release()
 
@@ -140,7 +160,8 @@ class Label:
 
 
 class Shown:
-    """One person on screen."""
+    """One person on screen. `keep` is raised when a full class makes the detection slower."""
+    keep = KEEP_SECONDS
 
     def __init__(self):
         self._boxes, self._faces, self.labels = deque(maxlen=30), deque(maxlen=30), {}
@@ -148,7 +169,7 @@ class Shown:
     @staticmethod
     def _add(past, t, new, size):
         """Damps jitter, but lets real movement straight through."""
-        if past and t - past[-1][0] < KEEP_SECONDS:
+        if past and t - past[-1][0] < Shown.keep:
             moved = new - past[-1][1]
             new = past[-1][1] + moved * np.clip(np.abs(moved).max() / (STEADY * size), 0.25, 1.0)
         past.append((t, new))
@@ -158,13 +179,13 @@ class Shown:
         """Where it was at time t, in between two detections if need be."""
         after = next((i for i, p in enumerate(past) if p[0] >= t), None)
         if after is None:
-            return past[-1][1] if past and t - past[-1][0] <= KEEP_SECONDS else None
+            return past[-1][1] if past and t - past[-1][0] <= Shown.keep else None
         (t1, b) = past[after]
         if after == 0:
             return b if t1 - t < 0.05 else None
         (t0, a) = past[after - 1]
-        if t1 - t0 > KEEP_SECONDS:
-            return a if t - t0 <= KEEP_SECONDS else None
+        if t1 - t0 > Shown.keep:
+            return a if t - t0 <= Shown.keep else None
         return a + (b - a) * (t - t0) / max(t1 - t0, 1e-6)
 
     def found(self, t, student, face):

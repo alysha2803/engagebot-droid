@@ -206,6 +206,14 @@ mkdir -p ~/.config/autostart
 cp /home/pi/engagebot-droid/pi_setup/droid-kiosk.desktop ~/.config/autostart/
 ```
 
+**Newer Raspberry Pi OS ignores that folder.** If `pgrep -l labwc` prints something, do this instead:
+
+```bash
+mkdir -p ~/.config/labwc
+cp ~/engagebot-droid/pi_setup/labwc-autostart ~/.config/labwc/autostart
+chmod +x ~/.config/labwc/autostart
+```
+
 No "check it worked" step here on its own — you'll confirm it in step 5
 below, since it only does anything on a fresh boot into the desktop.
 
@@ -315,3 +323,24 @@ If it's still noticeably slower than the camera after this, that's the
 realistic floor for "boot to desktop, then launch a browser" on this
 hardware — the remaining gap isn't a bug to chase further, just how long
 that path takes.
+
+---
+
+## Wi-Fi: make the Pi prefer the laptop's hotspot
+
+In class the video should go straight from the Pi to the laptop, not through a phone.
+
+On the laptop: **Settings > Network & internet > Mobile hotspot**. Set a simple name and
+password, and turn **Power saving** off, or Windows switches the hotspot off when nothing
+is connected.
+
+On the Pi, once (`nmcli connection show` lists the saved names):
+
+```bash
+sudo nmcli connection add type wifi ifname wlan0 con-name laptop-hotspot ssid 'LAPTOP_HOTSPOT_NAME' wifi-sec.key-mgmt wpa-psk wifi-sec.psk 'LAPTOP_HOTSPOT_PASSWORD' connection.autoconnect yes connection.autoconnect-priority 100
+sudo nmcli connection modify 'PHONE_CONNECTION_NAME' connection.autoconnect-priority 10
+```
+
+The highest number wins, but only among networks that are on when the Pi looks. So turn on
+the laptop's hotspot first, then the Pi. If it joined the phone anyway, restart the Pi.
+`classroom_session.py` finds the Pi's new address by itself.

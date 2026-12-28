@@ -9,7 +9,8 @@ runtime. Using onnxruntime directly avoids that conflict entirely while
 still using the same official model weights.
 
 This module only computes embeddings from a face crop + 5 landmark points
-(left eye, right eye, nose, mouth-left, mouth-right) that the existing
+(the eye on the left of the picture, the other eye, nose, mouth-left,
+mouth-right) that the existing
 MediaPipe pipeline already extracts -- it does no detection of its own.
 """
 import os
@@ -21,7 +22,7 @@ import onnxruntime as ort
 _MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "w600k_mbf.onnx")
 
 # Standard ArcFace 112x112 alignment template (5 points: left eye, right eye,
-# nose, mouth-left, mouth-right -- subject's own left/right). Published and
+# nose, mouth-left, mouth-right -- left/right as seen IN THE PICTURE). Published and
 # reused identically across the ArcFace/InsightFace ecosystem.
 _ARCFACE_TEMPLATE = np.array([
     [38.2946, 51.6963],
@@ -42,7 +43,10 @@ class FaceEmbedder:
                 "Download it from https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip "
                 "and extract w600k_mbf.onnx into engagebot-droid/models/."
             )
-        self._sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 4       # leaves room for the detector, which runs at the same time
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        self._sess = ort.InferenceSession(model_path, options, providers=["CPUExecutionProvider"])
         self._input_name = self._sess.get_inputs()[0].name
 
     def align(self, frame_bgr, five_points):
@@ -77,7 +81,11 @@ def cosine_similarity(a, b):
 
 def five_points_from_mediapipe(lm, w, h):
     """Derives the 5 ArcFace alignment points from MediaPipe FaceMesh landmarks,
-    reusing the same eye/mouth/nose indices droid.py already uses for EAR/MAR/pose."""
+    reusing the same eye/mouth/nose indices droid.py already uses for EAR/MAR/pose.
+
+    droid.py names the eyes from the person's side, so _RIGHT_EYE is on the left of
+    the picture. The template goes by the picture. With the eyes swapped, every face
+    is squashed the same wrong way and different people look alike."""
     from droid import _LEFT_EYE, _RIGHT_EYE, _MOUTH_LEFT, _MOUTH_RIGHT
 
     def _avg(ids):
@@ -90,4 +98,4 @@ def five_points_from_mediapipe(lm, w, h):
     nose      = (lm[4].x * w, lm[4].y * h)
     mouth_l   = (lm[_MOUTH_LEFT].x * w, lm[_MOUTH_LEFT].y * h)
     mouth_r   = (lm[_MOUTH_RIGHT].x * w, lm[_MOUTH_RIGHT].y * h)
-    return [left_eye, right_eye, nose, mouth_l, mouth_r]
+    return [right_eye, left_eye, nose, mouth_l, mouth_r]

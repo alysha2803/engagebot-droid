@@ -4,8 +4,9 @@ it there -- not on the laptop). Combines everything the Pi needs to serve
 into ONE process on ONE port, so there's a single systemd service to
 auto-start on boot (see pi_setup/):
 
-    GET  /stream.mjpg    -- MJPEG video from the CSI camera (Picamera2)
-    GET  /audio.pcm      -- raw PCM audio from the Pi's mic (sounddevice)
+    GET  /stream.mjpg    -- MJPEG video from the USB webcam if one is plugged in
+                            (Logitech C920), else from the Pi's own camera (Picamera2)
+    GET  /audio.pcm      -- raw PCM audio from the webcam's mic, else the default mic
     GET  /                the touchscreen's local kiosk page (kiosk.html)
     GET  /kiosk/state     the kiosk page's own poll endpoint (JSON)
     POST /kiosk           the laptop pushes session state + color here
@@ -48,9 +49,6 @@ import urllib.request
 import numpy as np
 import sounddevice as sd
 from flask import Flask, Response, jsonify, request, send_from_directory
-from picamera2 import Picamera2
-from picamera2.encoders import MJPEGEncoder
-from picamera2.outputs import FileOutput
 
 PORT = 5001
 AUDIO_SAMPLE_RATE = 16000
@@ -59,8 +57,7 @@ AUDIO_BLOCK_FRAMES = 1600   # 0.1s chunks at 16kHz
 app = Flask(__name__, static_folder=None)
 
 # ─────────────────────────────────────────────────────────────────────────
-# Video (MJPEG) -- the standard Picamera2 streaming pattern: a background
-# recording continuously writes JPEG frames into a shared buffer, and each
+# Video (MJPEG) -- a background thread or recording continuously writes JPEG frames into a shared buffer, and each
 # HTTP client's generator just waits on the condition variable for the next
 # one. Handles multiple simultaneous viewers correctly.
 # ─────────────────────────────────────────────────────────────────────────
@@ -78,18 +75,108 @@ class _StreamingOutput(io.BufferedIOBase):
             self.condition.notify_all()
 
 
-picam2 = Picamera2()
-picam2.configure(picam2.create_video_configuration(main={"size": (1280, 720)}))
+# A sharper picture lets the laptop read faces further back. Only a few pictures a
+# second are sent, because the laptop can't use more and the rest just fill up the Wi-Fi.
+# To go back to the old picture: VIDEO_SIZE=1280x720 in pi.env, then restart the service.
+VIDEO_SIZE = tuple(int(v) for v in os.getenv("VIDEO_SIZE", "1920x1080").lower().split("x"))
+VIDEO_FPS = float(os.getenv("VIDEO_FPS", "10"))
+
+
+def _configure_camera(camera):
+    """The asked size with the camera's full width of view, or plain 1280x720 if that fails.
+
+    Some Pi cameras quietly zoom in at 1920x1080 and would cut off the sides of the
+    class, so this picks a sensor mode that sees everything."""
+    try:
+        modes = camera.sensor_modes
+        widest = max(m["crop_limits"][2] for m in modes)
+        full = [m for m in modes if m["crop_limits"][2] >= 0.98 * widest and m.get("fps", 0) >= 10]
+        big_enough = [m for m in full if m["size"][0] >= VIDEO_SIZE[0]]
+        mode = min(big_enough, key=lambda m: m["size"][0]) if big_enough else max(full, key=lambda m: m["size"][0])
+        camera.configure(camera.create_video_configuration(
+            main={"size": VIDEO_SIZE}, buffer_count=4, sensor={"output_size": mode["size"], "bit_depth": mode["bit_depth"]}))
+        print(f"Camera: {VIDEO_SIZE[0]}x{VIDEO_SIZE[1]} from sensor mode {mode['size']}, sending up to {VIDEO_FPS:g} pictures/s", flush=True)
+    except Exception as exc:
+        print(f"Camera: {VIDEO_SIZE} didn't work ({exc}), using 1280x720", flush=True)
+        camera.configure(camera.create_video_configuration(main={"size": (1280, 720)}))
+
+
+def _webcam_numbers():
+    """The /dev/videoN numbers of USB webcams. The Pi's own camera uses /dev/video too, so go by USB."""
+    found = []
+    for path in glob.glob("/sys/class/video4linux/video*"):
+        if "/usb" in os.path.realpath(path):
+            found.append(int(path.rsplit("video", 1)[1]))
+    return sorted(found)
+
+
+def _open_webcam():
+    """An opened USB webcam, or None if there isn't one that gives pictures."""
+    numbers = _webcam_numbers()
+    if not numbers:
+        return None
+    import cv2
+    for number in numbers:      # a webcam has a second number that gives no pictures
+        for width, height in (VIDEO_SIZE, (1280, 720)):
+            cap = cv2.VideoCapture(number, cv2.CAP_V4L2)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            cap.set(cv2.CAP_PROP_FPS, 15)
+            ok, frame = cap.read() if cap.isOpened() else (False, None)
+            if ok:
+                print(f"Camera: USB webcam {frame.shape[1]}x{frame.shape[0]}, sending up to {VIDEO_FPS:g} pictures/s", flush=True)
+                return cap
+            cap.release()
+    return None
+
+
+def _webcam_loop(cap):
+    import cv2
+    due, misses = 0.0, 0
+    while True:
+        if not cap.grab():
+            misses += 1
+            if misses > 50:
+                print("Camera: the webcam stopped giving pictures, restarting", flush=True)
+                os._exit(1)     # the service starts this program again
+            time.sleep(0.1)
+            continue
+        misses, now = 0, time.monotonic()
+        if now < due - 0.01:    # only turn into JPEG what will be sent
+            continue
+        due = max(due + 1 / VIDEO_FPS, now)
+        ok, frame = cap.retrieve()
+        if ok:
+            ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            _video_output.write(jpg.tobytes())
+
+
 _video_output = _StreamingOutput()
-picam2.start_recording(MJPEGEncoder(), FileOutput(_video_output))
+_webcam = _open_webcam()
+if _webcam is not None:
+    threading.Thread(target=_webcam_loop, args=(_webcam,), daemon=True).start()
+else:
+    from picamera2 import Picamera2
+    from picamera2.encoders import MJPEGEncoder
+    from picamera2.outputs import FileOutput
+    picam2 = Picamera2()
+    _configure_camera(picam2)
+    picam2.start_recording(MJPEGEncoder(), FileOutput(_video_output))
 
 
 def _mjpeg_frames():
+    due = 0.0
     while True:
         with _video_output.condition:
             _video_output.condition.wait()
             frame = _video_output.frame
-        yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n\r\n")
+        now = time.monotonic()
+        if now < due - 0.01:
+            continue
+        due = max(due + 1 / VIDEO_FPS, now)
+        yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n\r\n")
 
 
 @app.route("/stream.mjpg")
@@ -119,7 +206,16 @@ def _audio_callback(indata, frames, time_info, status):
         pass
 
 
+def _webcam_mic():
+    """The webcam's own mic by name, or None for the default one. Card numbers change, names don't."""
+    for i, device in enumerate(sd.query_devices()):
+        if device["max_input_channels"] > 0 and any(n in device["name"].lower() for n in ("c920", "webcam")):
+            return i
+    return None
+
+
 _audio_stream = sd.InputStream(
+    device=_webcam_mic(),
     samplerate=AUDIO_SAMPLE_RATE, channels=1, dtype="int16",
     blocksize=AUDIO_BLOCK_FRAMES, callback=_audio_callback,
 )

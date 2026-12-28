@@ -48,3 +48,11 @@ Two Roboflow datasets, both CC BY 4.0 (credit both in the report):
 It mistakes writing for sleeping much less often, but in crowded classrooms it also misses more students who really are asleep.
 The face checks in `student_states.py` are there because the model alone called many front-facing students in the
 films "turned around". A hand on the head doesn't count as a raised hand (`ON_HEAD` and the two limits below it).
+
+## If the internet drops during a lesson
+
+The lesson keeps going and is saved in `sessions/` on the laptop. It's sent when the lesson
+ends. If that fails, run `python lesson_store.py` later. `sessions/` holds face data and is
+never committed.
+
+`python -m pytest tests` checks the matching (`people.py`) and the saving (`lesson_store.py`).

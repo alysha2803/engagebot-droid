@@ -1,5 +1,6 @@
 """
 Phase 2: matches a live face embedding against a class's enrolled students.
+Used by the test tools. The live session uses people.py.
 
 Uses RELATIVE best-match, not a fixed global threshold (see face_match_test.py
 for why: the w600k_mbf model's absolute similarity scale doesn't split cleanly
@@ -14,7 +15,7 @@ from typing import Optional
 
 from face_embedding import cosine_similarity
 
-MIN_SCORE  = 0.60   # top candidate must at least clear this to be considered
+MIN_SCORE  = 0.40   # top candidate must at least clear this to be considered
 MIN_MARGIN = 0.05   # ...and beat the second-best candidate by at least this much
 
 

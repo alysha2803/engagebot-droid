@@ -15,3 +15,6 @@ research_outbox/
 
 # Pi settings (holds the droid key)
 pi.env
+
+# Lessons waiting to be sent (hold student results and face data)
+sessions/
