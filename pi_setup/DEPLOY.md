@@ -344,3 +344,25 @@ sudo nmcli connection modify 'PHONE_CONNECTION_NAME' connection.autoconnect-prio
 The highest number wins, but only among networks that are on when the Pi looks. So turn on
 the laptop's hotspot first, then the Pi. If it joined the phone anyway, restart the Pi.
 `classroom_session.py` finds the Pi's new address by itself.
+
+If the Pi joins the laptop's hotspot but gets no address (Windows sometimes doesn't hand them
+out), give it a fixed one:
+
+```bash
+sudo nmcli connection modify laptop-hotspot ipv4.method manual ipv4.addresses 192.168.137.200/24 ipv4.gateway 192.168.137.1 ipv4.dns 8.8.8.8
+```
+
+---
+
+## The screen (needed again after reinstalling the Pi)
+
+The droid's screen plugs onto the Pi's pins, so the Pi doesn't find it by itself. Add these lines
+to the end of `/boot/firmware/config.txt`, then restart:
+
+```
+[all]
+dtparam=spi=on
+dtoverlay=piscreen,speed=16000000,drm
+```
+
+Don't run `LCD-show`: it is for older systems and changes the startup settings.
